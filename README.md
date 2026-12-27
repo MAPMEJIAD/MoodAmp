@@ -52,13 +52,13 @@ The interface is in Russian. The main controls are on the amp.
 1. Click the **folder** to open one or more files. MoodAmp accepts MP3, FLAC, WAV, OGG, M4A, AAC, WMA and audio from MP4.
 2. Click or drag the **progress bar** to jump to a riff. Use the **knob** for volume and the **toggle switch** to mute.
 3. Move the ten **faders** from 31 Hz to 16 kHz, or open the **gear** to choose an EQ preset.
-4. If the motion feels early, increase **Задержка движений** in settings. If it feels late, decrease it. The range is ±500 ms.
+4. If the motion feels early, increase the **motion delay** in settings. If it feels late, decrease it. Look for the field measured in milliseconds. The range is ±500 ms.
 
 Press **F8** to inspect rhythm analysis during playback. On fast tracks, Charlie can move at half tempo so her headbangs stay in time.
 
 ## Optional features
 
-**Head tracking for Charlie.** Open the gear menu, enable **Управлять кивками через камеру** and run the three five-second calibration steps while seated. Stay still, nod normally, then try a stronger comfortable nod. The camera worker runs locally.
+**Head tracking for Charlie.** Open the gear menu and select the camera checkbox below the diagnostics button. Run the three five-second calibration steps while seated. Stay still, nod normally, then try a stronger nod that feels comfortable. The camera worker runs locally.
 
 **Instrument separation.** Classic mode analyzes the mix. For a closer look at the guitar and drums, install the optional Demucs worker from the project root.
 
@@ -80,5 +80,5 @@ This downloads the model and installs the worker in `.venv-demucs`. Restart Mood
 
 MoodAmp uses Python, PySide6 and OpenGL for the player and scenes, FFmpeg for decoding, and NumPy, SciPy and sounddevice for audio processing and playback.
 
-- [How the music analysis works](docs/MUSIC_ANALYSIS.md) · Russian
-- [Doomer rig, animation and Blender workflow](docs/DOOMER.md) · Russian
+- [How the music analysis works](docs/MUSIC_ANALYSIS.md)
+- [Doomer rig, animation and Blender workflow](docs/DOOMER.md)
