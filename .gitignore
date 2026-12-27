@@ -1,0 +1,43 @@
+# Local Python environments and generated files
+/venv/
+/.venv/
+/.venv-demucs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local tools and settings
+.vs/
+.vscode/
+.idea/
+*.user
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local music and debug captures
+/music/
+/captures/
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.ogg
+*.mp4
+*.npz
+!/assets/doomer/doomer.npz
+!/assets/doomer/gopnik.npz
+!/assets/doomer/deliverables/mike.npz
+!/assets/doomer/deliverables/doomer_preview.mp4
+*.blend[0-9]*

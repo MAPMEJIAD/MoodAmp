@@ -1,0 +1,37 @@
+"""Install the optional worker separately from the Qt player."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import venv
+
+ROOT = Path(__file__).resolve().parents[1]
+ENV = ROOT / '.venv-demucs'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cuda', action='store_true', help='Install the CUDA 11.8 build of PyTorch')
+    args = parser.parse_args()
+    if not (3, 11) <= sys.version_info[:2] <= (3, 13):
+        parser.error('Use Python 3.11, 3.12 or 3.13 for the Demucs worker.')
+    python = ENV / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    if not python.is_file():
+        venv.create(ENV, with_pip=True)
+
+    def run(*command):
+        subprocess.run([str(python), *command], cwd=ROOT, check=True)
+
+    build = 'cu118' if args.cuda else 'cpu'
+    run('-m', 'pip', 'install', '--index-url', f'https://download.pytorch.org/whl/{build}',
+        f'torch==2.7.1+{build}', f'torchaudio==2.7.1+{build}')
+    run('-m', 'pip', 'install', 'demucs==4.0.1', 'numpy>=1.26,<2.4')
+    run('-m', 'pip', 'check')
+    run('-m', 'metal_girl.separation')
+    run('-I', '-c', 'import torch, torchaudio, demucs.htdemucs; '
+        'print("Demucs ready on", "CUDA" if torch.cuda.is_available() else "CPU")')
+
+
+if __name__ == '__main__':
+    main()

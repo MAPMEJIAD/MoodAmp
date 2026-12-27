@@ -1,0 +1,1 @@
+"""Metal Girl audio player."""
