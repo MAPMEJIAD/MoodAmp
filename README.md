@@ -7,10 +7,11 @@ MoodAmp is a Windows music player for your local library. A 3D guitarist moves t
 | Charlie Rose · Gothic stage | Doomer · Summer evening |
 | :--- | :--- |
 | [![Charlie with a red guitar under stage lights, next to the amp controls](docs/screenshots/charlie-player.jpg)](docs/screenshots/charlie-player.jpg) | [![Doomer playing on a bench at sunset, with a vintage amp and VHS grain](docs/screenshots/doomer-player.jpg)](docs/screenshots/doomer-player.jpg) |
-| Charlie nods through quieter passages and leans into heavy riffs. Switch between a gothic stage with drum-driven lighting and a rehearsal studio. | Doomer strums along as the sun sets behind the apartment blocks. Pause the track and his hand freezes mid-stroke while the VHS grain keeps moving. |
-| `Start_Charlie.cmd` | `Start_Doomer.cmd` |
+| Charlie plays rhythm guitar alongside Scarlet on bass and Roxy on drums. The trio moves independently and comes together on strong accents. Switch between a gothic stage with drum-driven lighting and a rehearsal studio. | Doomer strums along as the sun sets behind the apartment blocks. Pause the track and his hand freezes mid-stroke while the VHS grain keeps moving. |
 
-You choose the scene when you launch the player. Try the same track in both. The musicians follow the beat with animated strumming and chord patterns. The finger positions are illustrative.
+Open **Start_MoodAmp.cmd** to choose a scene. During playback, press **F2** or click the **two-person button** next to the gear on the amp to switch scenes. Your playlist, playback position, pause state, volume and EQ carry over. Switching to Doomer turns off Charlie's camera control.
+
+Try the same track in both scenes. The musicians follow the beat with animated strumming and chord patterns. The finger positions are illustrative.
 
 ## Quick start on Windows
 
@@ -28,7 +29,7 @@ py -3.13 -m venv venv
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Double-click **Start_Charlie.cmd** or **Start_Doomer.cmd**. Both launchers use the `venv` folder created above. Charlie’s launcher also sets a Windows high-performance GPU preference for its own executable.
+Double-click **Start_MoodAmp.cmd**. The player uses the `venv` folder created above. To skip the chooser, use **Start_Charlie.cmd** or **Start_Doomer.cmd**. Charlie’s dedicated launcher also sets a Windows high-performance GPU preference for its own executable.
 
 <details>
 <summary>Launch directly from PowerShell</summary>
@@ -36,8 +37,11 @@ Double-click **Start_Charlie.cmd** or **Start_Doomer.cmd**. Both launchers use t
 Choose one of these commands to run the player with the standard Python executable.
 
 ```powershell
-# Charlie Rose
+# Choose a character
 .\venv\Scripts\python.exe -m metal_girl
+
+# Charlie Rose
+.\venv\Scripts\python.exe -m metal_girl --charlie
 
 # Doomer
 .\venv\Scripts\python.exe -m metal_girl --doomer
@@ -54,7 +58,13 @@ The interface is in Russian. The main controls are on the amp.
 3. Move the ten **faders** from 31 Hz to 16 kHz, or open the **gear** to choose an EQ preset.
 4. If the motion feels early, increase the **motion delay** in settings. If it feels late, decrease it. Look for the field measured in milliseconds. The range is ±500 ms.
 
-Press **F8** to inspect rhythm analysis during playback. On fast tracks, Charlie can move at half tempo so her headbangs stay in time.
+Press **F8** to inspect rhythm analysis during playback. On the concert stage, **Своя пластика · общие акценты** lets the musicians follow their own parts between shared accents. On fast tracks, Charlie can move at half tempo so her headbangs stay in time.
+
+## Concert assets
+
+Git LFS supplies the runtime files for Scarlet (`assets/bass/scarlet.npz`), Roxy and her kit (`assets/drums/stage_kit.npz`), and Charlie’s hair (`assets/charlie/rouge_hair.npz`). Playback requires no Blender installation.
+
+The optional builders in `tools/` use local source assets. To rebuild these files, provide the original Scarlet and bass folders under `assets/bass/`, the Blender scene at `assets/drums/drummer.blend`, or the hair archive at `assets/charlie/girl-red-and-white-hair.zip`. These inputs are excluded from the repository.
 
 ## Optional features
 
@@ -67,6 +77,10 @@ Press **F8** to inspect rhythm analysis during playback. On fast tracks, Charlie
 ```
 
 This downloads the model and installs the worker in `.venv-demucs`. Restart MoodAmp and select **Hybrid · Demucs** in **F8**. The worker separates instruments in the background while you hear the original mix through the EQ.
+
+**Neural drum tracking for Charlie's stage.** For non-commercial use, add `--drums` to the setup command above. Add `--cuda` as well for a supported NVIDIA GPU. This installs ONNX Runtime in the player environment and downloads two checksum-verified models. Restart MoodAmp and select **Demucs + ADTOF + OaF** in **F8**. The first play starts with the existing analysis while the models work. Subsequent plays reuse the cached events. Switching back to Hybrid or Classic keeps those caches independent.
+
+Demucs supplies a temporary 44.1 kHz drum stem. [ADTOF Frame_RNN](https://huggingface.co/thebluescreen/adtof-drums-onnx) by Zehren, Alunno and Bientinesi (CC BY-NC-SA 4.0) detects attacks. [Magenta Onsets and Frames](https://huggingface.co/thebluescreen/oaf-drums-onnx) by Callender, Hawthorne and Engel (Apache 2.0) helps estimate velocity and distinguish crash from ride. Both ONNX conversions are by thebluescreen. Hi-hat openness is estimated from high-frequency decay. The F8 meters show detected hits over the last 160 ms, including hits the two hands cannot physically play together. Playback stays offline. The cache stores analysis data only.
 
 ## Troubleshooting
 

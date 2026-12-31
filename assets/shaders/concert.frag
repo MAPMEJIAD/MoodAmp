@@ -2,6 +2,11 @@
 in vec2 uv;
 out vec4 frag;
 uniform sampler2D atlas;
+uniform sampler2D drummer;
+uniform sampler2D bassist;
+uniform bool showBass;
+uniform vec2 bassFrame;
+uniform vec2 bassStance;
 uniform vec4 scene;
 uniform vec2 wash;
 
@@ -21,16 +26,22 @@ vec3 art(float x,float y){
 }
 float beam(vec2 p,vec2 origin,float slope){
     vec2 d=p-origin;
-    float x=(d.x-slope*d.y)/(9.+max(d.y,0.)*.18);
+    float radius=9.+max(d.y,0.)*.18;
+    float offset=d.x-slope*d.y;
+    // Outside two radii the shaft is below one display level.
+    if(d.y<=-5. || d.y>=690. || abs(offset)>2.25*radius) return 0.;
+    float x=offset/radius;
     return exp(-x*x*1.7)*smoothstep(-5.,14.,d.y)*(1.-smoothstep(20.,690.,d.y));
 }
 void spotlight(inout vec3 col, vec2 p, vec2 origin, float slope, vec3 tint,
                float phase, float power, float mist){
+    vec2 d=p-origin;
+    if(d.y>=690. || d.y<=-170. ||
+       (abs(d.x)>170. && abs(d.x-slope*d.y)>2.25*(9.+max(d.y,0.)*.18))) return;
     float t=scene.x;
     // Independent, smooth lamp fluctuations. The kick drives a shared accent.
     float pulse=.5+.32*sin(t*5.1+phase)+.18*sin(t*8.9-phase*1.7);
     float level=.32+.63*pulse+scene.z*(.45+.34*pulse);
-    vec2 d=p-origin;
     if(abs(d.x)<170. && abs(d.y)<170.){
         float r2=dot(d,d);
         // Dim the photographed LEDs along with their corresponding shaft.
@@ -43,49 +54,40 @@ void main(){
     float t=scene.x, hit=scene.z, heavy=scene.w;
     vec2 p=vec2(uv.x,1.-uv.y)*vec2(1672.,941.);
     float x=p.x, y=p.y;
-    // Preserve the rose window and drums on taller displays.
-    float scale=clamp(scene.y/(16./9.),.70,1.2);
-    if(y>299.) y=299.+(y-299.)*mix(1./scale,1.,smoothstep(410.,710.,y));
-    else y=299.+(y-299.)*mix(1.,1./scale,smoothstep(30.,265.,y));
-    y=max(y,0.);
-    // Reuse the unoccupied architecture, drum riser and side towers
-    // as separate stage pieces. Reserve a black drape behind the player.
-    vec3 drape=vec3(.08,.033,.055)*(.78+.25*sin(x*.043)+.12*sin(x*.083));
-    float wy=y;
-    if(y>337.) wy=337.+66.*(1.-exp(-(y-337.)/66.));
-    vec3 wall=art(min(x,997.),mix(wy,min(y,405.),smoothstep(526.,626.,x)));
-    wall*=1.+(.17*heavy+.32*hit)*smoothstep(.2,.85,wall.r);
-    vec3 col=mix(wall,drape,max(smoothstep(961.,998.,x),mix(smoothstep(345.,538.,y),smoothstep(385.,405.,y),smoothstep(515.,626.,x))));
-    if(x>995. && y<110.){
-        vec3 rig=art(x,min(y,85.));
-        col=mix(col,rig,smoothstep(995.,1010.,x)*(1.-smoothstep(44.,85.,y)));
+    vec3 col=art(x,y);
+    col*=1.+(.17*heavy+.32*hit)*smoothstep(.2,.85,col.r);
+
+    // Keep the kit on the riser as the window changes shape. The contact
+    // line is measured in the transparent Blender render, including its margins.
+    vec2 size=vec2(textureSize(drummer,0));
+    float height=min(350.,590.*scene.y*size.y/size.x*941./1672.);
+    float width=height*size.x/size.y*1672./(941.*scene.y);
+    vec2 kit=(p-vec2(811.,521.))/vec2(width,height);
+    vec2 contact=kit*vec2(2.7,45.);
+    col*=1.-.85*exp(-dot(contact,contact));
+    vec2 st=kit+vec2(.5,.888);
+    if(all(greaterThanEqual(st,vec2(0.))) && all(lessThanEqual(st,vec2(1.)))){
+        vec4 band=texture(drummer,vec2(st.x,1.-st.y));
+        vec3 light=vec3(.86,.80,.85)+hit*vec3(.28,.22,.21)+.09*heavy;
+        col=col*(1.-band.a)+band.rgb*light;
     }
-    col+=vec3(.105,.019,.029)*exp(-abs(y-443.)*.016);
-    float side=min(x,1672.-x);
-    vec3 tower=art(min(side,230.),min(y,410.));
-    if(y>405.) tower=art(min(side,230.),195.+abs(mod(y-405.,420.)-210.));
-    col=mix(col,tower,(1.-smoothstep(148.,222.,side))*(1.-smoothstep(647.,703.,y)));
-    float dx=abs(x-811.);
-    // Mirror the right kick drum below the cymbals.
-    if(dx<190. && y>358. && y<520.){
-        vec3 drums=art(818.+dx,y);
-        col=mix(col,drums,smoothstep(358.,404.,y)*(1.-smoothstep(155.,188.,dx)));
-    }
-    if(y>=516. && y<720.){
-        float panel=abs(mod(x-920.+97.,194.)-97.);
-        vec3 riser=art(920.+panel,y);
-        col=mix(col,riser,(1.-smoothstep(294.,360.,dx))*smoothstep(516.,523.,y));
-    }
-    // Reflections broken up by the grain of the stage boards.
-    if(y>669.){
-        float grain=noise(vec2(x*.027,y*.6))+.3*hash(floor(p));
-        float r=sin(.009*x+.29*grain);
-        vec3 floorCol=vec3(.074,.041,.06)+vec3(.63,.052,.092)*pow(abs(r),12.)*grain*(.64+.32*hit);
-        float patchX=818.+abs(mod(x-916.+151.,302.)-151.);
-        vec3 boards=art(patchX,clamp(y,719.,938.));
-        floorCol=mix(floorCol,boards,.63*smoothstep(717.,748.,y));
-        floorCol*=.37+.63*smoothstep(.0,.07,fract((y-663.)/53.));
-        col=mix(col,floorCol,smoothstep(669.,711.,y));
+    // Scarlet between the riser and Charlie.
+    if(showBass){
+        float bassHeight=bassFrame.y*941.;
+        vec2 bassSize=bassHeight*vec2(.8*1672./(941.*scene.y),1.);
+        // Keep the headstock clear of the drummer on narrower displays.
+        float centerX=min(455.,740.-.56*bassSize.x);
+        vec2 bass=(p-vec2(centerX,bassFrame.x*941.))/bassSize;
+        vec2 shadow=(bass+vec2(.068,0.))*vec2(2.6,26.);
+        vec2 boots=(bass.x+.068+vec2(1.,-1.)*(.059+.089*bassStance))*14.;
+        float contact=min(boots.x*boots.x,boots.y*boots.y)+4900.*bass.y*bass.y;
+        col*=1.-.55*exp(-dot(shadow,shadow))-.42*exp(-contact);
+        vec2 player=vec2(bass.x*(.8/.92),bass.y)+vec2(.5,.97);
+        if(all(greaterThanEqual(player,vec2(0.))) && all(lessThanEqual(player,vec2(1.)))){
+            vec4 solo=texture(bassist,vec2(player.x,1.-player.y));
+            vec3 light=vec3(.95,.83,.88)+hit*vec3(.28,.22,.21)+.09*heavy;
+            col=col*(1.-solo.a)+solo.rgb*light;
+        }
     }
     vec2 fog=vec2(x*.006-t*.19,y*.018+.18*sin(t*.7+x*.009));
     float mist=noise(fog)*.55+noise(fog*2.6+vec2(t*.24,.0))*.3+noise(fog*6.1)*.15;
@@ -97,14 +99,16 @@ void main(){
     vec3 ruby=vec3(.83,.026,.047), ivory=vec3(.59,.48,.43);
     float power=.52+.42*heavy;
     vec2 rig=vec2(x,y);
-    spotlight(col,rig,vec2(328,58),.4+swing,ruby,0.,power,mist);
-    spotlight(col,rig,vec2(1497,55),-.41-swing,ruby,2.6,power,mist);
-    spotlight(col,rig,vec2(817,24),-.09+.5*sin(t*.5),ruby,4.1,power,mist);
-    spotlight(col,rig,vec2(911,62),.34-swing,ruby,1.7,power*.6,mist);
-    spotlight(col,rig,vec2(418,17),.64-swing,ivory,3.4,.5,mist);
-    spotlight(col,rig,vec2(1401,19),-.69+swing,ivory,.7,.5,mist);
-    spotlight(col,rig,vec2(1025,62),-.54+.5*swing,ivory,5.1,.28,mist);
-    spotlight(col,rig,vec2(1318,63),.32+.5*swing,ivory,2.1,.28,mist);
+    if(y<754.){
+        spotlight(col,rig,vec2(328,58),.4+swing,ruby,0.,power,mist);
+        spotlight(col,rig,vec2(1497,55),-.41-swing,ruby,2.6,power,mist);
+        spotlight(col,rig,vec2(817,24),-.09+.5*sin(t*.5),ruby,4.1,power,mist);
+        spotlight(col,rig,vec2(911,62),.34-swing,ruby,1.7,power*.6,mist);
+        spotlight(col,rig,vec2(418,17),.64-swing,ivory,3.4,.5,mist);
+        spotlight(col,rig,vec2(1401,19),-.69+swing,ivory,.7,.5,mist);
+        spotlight(col,rig,vec2(1025,62),-.54+.5*swing,ivory,5.1,.28,mist);
+        spotlight(col,rig,vec2(1318,63),.32+.5*swing,ivory,2.1,.28,mist);
+    }
     if(wash.x>0.){
         // The lamps cut through the haze as the overhead house lights fall away.
         vec3 dark=col*vec3(.205,.19,.33)+vec3(.015,.019,.055)*mist;

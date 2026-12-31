@@ -36,8 +36,19 @@ Desktop.ini
 *.ogg
 *.mp4
 *.npz
-!/assets/doomer/doomer.npz
-!/assets/doomer/gopnik.npz
+!/assets/charlie/rouge_hair.npz
+!/assets/drums/stage_kit.npz
 !/assets/doomer/deliverables/mike.npz
 !/assets/doomer/deliverables/doomer_preview.mp4
 *.blend[0-9]*
+
+/assets/bass/*
+!/assets/bass/scarlet.npz
+
+# Local inputs and previews for the optional Blender asset builders
+/assets/drums/*
+!/assets/drums/stage_kit.npz
+/assets/charlie/girl-red-and-white-hair.zip
+/assets/images/scarlet_bass.png
+/assets/no_role_girl/
+/tests/test_music/

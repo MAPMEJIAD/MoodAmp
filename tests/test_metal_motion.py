@@ -2,22 +2,22 @@ import unittest
 
 import numpy as np
 
-from metal_girl.charlie_model import Model, weights
+from metal_girl.charlie_model import CABINET_FRONT, CABINET_LEFT, CABINET_WIDTH, TO_SCREEN, Model, weights
 from metal_girl.performance import DeepMotion, Fretting, SHAPES, shape
 from metal_girl.rhythm import RATE, features, guitar_activity
 from metal_girl.stage import (
-    ARMS, HIP, LEGS, SKULL, V, deep_curve, floor_step, fold_clearance, head_windup, move,
+    ARMS, HIP, LEGS, SKULL, V, body_pose, deep_curve, floor_step, fold_clearance, head_windup, move,
     nod_pose, pose, quiet_passages, riff_curve, squat_depth, stance_root, turn,
 )
 
 
-def sample(bend,stroke=0.,name='Rest 3'):
+def sample(bend,stroke=0.,name='Rest 3',position=None):
     fret = Fretting()
     fret.params = shape(name)
-    root = move(-.085*bend,.067*bend,-.021*bend)
-    pelvis = turn(root,HIP,30*bend)
-    lumbar = turn(pelvis,(-.045,.074,1.058),33*bend,fold_clearance(bend,0.)[0])
-    torso = turn(lumbar,(-.04,.102,1.161),32*bend)
+    if position is not None:
+        fret.follow(position,0.)
+    pelvis,lumbar,torso = body_pose(0.,0.,0.,0.,0.,hip=bend,spine=bend,
+                                    shoulder=bend,tilt=fold_clearance(bend,0.)[0])
     neck,head = nod_pose(torso,0.)
     return pose(pelvis,lumbar,torso,neck,head,stroke,fret,bend,0.,0.)
 
@@ -78,15 +78,15 @@ class MotionTest(unittest.TestCase):
         soft = (smooth(xyz[:,2],1.165,1.23)*(1-smooth(xyz[:,2],1.285,1.34))
                 *(1-smooth(xyz[:,1],-.012,.063))*(main<=2))
         points = np.column_stack((xyz,np.ones(len(xyz))))
-        for name in ('E5','A5'):
+        for name,position in [('E5',None),('A5',None),('Rest 3',1.),('Rest 3',5.),('Rest 3',10.)]:
             for fold in np.linspace(.25,1.,16):
-                joints = sample(float(fold),name=name)
+                joints = sample(float(fold),name=name,position=position)
                 matrices = np.array([m.copyDataTo() for m in joints]).reshape(-1,4,4)
                 skin = np.einsum('ni,nijk->njk',w,matrices[ids])
                 # Include the maximum forward displacement of the top.
                 points[:,1] = xyz[:,1]-.009*soft
                 world = np.einsum('nij,nj->ni',skin,points)[:,:3]
-                self.assertFalse(mesh_overlap(world[top],world[thigh]),(name,fold))
+                self.assertFalse(mesh_overlap(world[top],world[thigh]),(position,fold))
 
     def test_chest_spring_is_bounded_and_settles_without_a_seek_impulse(self):
         from metal_girl.performance import ChestSpring
@@ -122,6 +122,88 @@ class MotionTest(unittest.TestCase):
                 self.assertLess((upper.map(b)-lower.map(b)).length(),1e-5)
                 self.assertLess((lower.map(c)-c).length(),1e-5)
 
+    def test_fretting_follows_neck_in_both_stances_and_bows(self):
+        for bend in (0.,.3,.5,1.):
+            for step in (0.,1.):
+                locations = []
+                for position in np.linspace(1.,10.,19):
+                    grip = Fretting()
+                    grip.follow(float(position),.35)
+                    body = turn(move(0.,0.,0.),HIP,80*bend)
+                    joints = pose(body,body,body,body,body,1.,grip,bend,0.,0.,step)
+                    a,b,c,_ = ARMS[1]
+                    upper,lower = joints[24:26]
+                    self.assertLess((upper.map(b)-lower.map(b)).length(),1e-5)
+                    self.assertLess((lower.map(c)-joints[16].map(c)).length(),1e-5)
+                    hand = joints[7].inverted()[0]*joints[16]
+                    locations.append(hand.map(c)-c)
+                axis = V(.911,-.155,.382).normalized()
+                for before,after in zip(locations,locations[1:]):
+                    self.assertGreater(V.dotProduct((before-after).normalized(),axis),.999)
+                self.assertGreater((locations[0]-locations[-1]).length(),.19)
+
+    def test_strap_allows_small_motion_in_bow_with_boot_on_amp(self):
+        from metal_girl.stage import instrument_pose
+        fret = Fretting()
+        fret.follow(4.,0.)
+        for step in (0.,1.):
+            for fold in (0.,1.):
+                tilt = fold_clearance(fold,step)[0]
+                def torso(rock,sink):
+                    return body_pose(step,0.,0.,0.,rock,0.,0.,fold,fold,fold,tilt,sink)[2]
+                neutral = torso(0.,.014)
+                guitars = [instrument_pose(body,0.,fret,fold,step,neutral)[0]
+                           for body in (neutral,torso(-5.,.025))]
+                if fold and not step:
+                    a,b = guitars
+                    axis = V(.911,-.155,.382)
+                    drift = (a.map(ARMS[0][2])-b.map(ARMS[0][2])).length()
+                    self.assertTrue(.001 < drift < .018,drift)
+                    self.assertLess((a.mapVector(axis)-b.mapVector(axis)).length(),.02)
+                else:
+                    a,b = guitars
+                    axis = V(.911,-.155,.382)
+                    self.assertGreater((a.mapVector(axis)-b.mapVector(axis)).length(),.01)
+                    self.assertGreater((a.map(ARMS[0][2])-b.map(ARMS[0][2])).length(),.005)
+
+    def test_attack_clock_holds_chords_and_crosses_once_per_attack(self):
+        from metal_girl.stage import attack_motion, pick_events
+        ages = np.arange(100)/50.
+        ages[20:] -= .39
+        ages[27:] -= .14
+        events = pick_events(ages,.02)
+        np.testing.assert_allclose(events,[.02,.41,.55])
+        def wrist(t):
+            return attack_motion(events,t,1.,1.,3.)[1]
+        for hit in events:
+            self.assertAlmostEqual(wrist(hit),0.)
+            self.assertLess(wrist(hit-.01)*wrist(hit+.01),0.)
+        self.assertAlmostEqual(wrist(1.),wrist(1.8))
+        self.assertEqual(attack_motion(events,.41,0.,1.,3.),(0.,0.,0.))
+
+    def test_pitch_change_only_fills_a_gap_in_the_pick_clock(self):
+        from metal_girl.stage import pick_events
+        ages = np.arange(100)/50.
+        frets = np.ones(100)
+        frets[10:30] = 4.
+        events = pick_events(ages,0.,frets)
+        np.testing.assert_allclose(events,[0.,.48])
+
+    def test_picking_lead_and_palm_mute(self):
+        from metal_girl.stage import pick_motion, picking_density
+        slow,fast = [picking_density((np.arange(200)%n)/50.)[100] for n in (50,10)]
+        self.assertEqual(pick_motion(0.,2,0.,1.,fast),(0.,0.,0.))
+        for density in (slow,fast):
+            arm,wrist,mute = pick_motion(0.,1,1.,1.,density)
+            self.assertGreater(arm,0.)
+            self.assertEqual(wrist,0.)
+            self.assertEqual(pick_motion(0.,1,1.,0.,density)[2],0.)
+            self.assertEqual(mute,float(density==fast))
+        wide = pick_motion(.25,1,1.,1.,slow)
+        tight = pick_motion(.25,1,1.,1.,fast)
+        self.assertLess(tight[0],wide[0]*.5)
+        self.assertLess(tight[1],wide[1])
+
     def test_strum_crosses_strings_at_pickup_height(self):
         # Mesh vertex on the string-facing edge of the picking fingers.
         tip = V(.023846,-.161401,1.183862)
@@ -137,17 +219,19 @@ class MotionTest(unittest.TestCase):
             self.assertGreater(heights[0],.016)
             self.assertLess(heights[-1],-.016)
 
-    def test_guitar_hangs_from_both_arms_without_locking_elbows(self):
-        for name in ('E5','Barre 3','A5'):
-            for bend in (.46,1.):
-                for stroke in (-1.,0.,1.):
-                    joints = sample(bend,stroke,name)
-                    for a,b,c,hand in ARMS:
-                        reach = joints[hand].map(c)-joints[2].map(a)
-                        length = (a-b).length()+(b-c).length()
-                        self.assertTrue(.94 < reach.length()/length < .99)
-                        if bend == 1.:
-                            self.assertLess(reach.z(),-.25)
+    def test_bow_keeps_neck_angle_and_elbow_down(self):
+        a,b,c,_ = ARMS[1]
+        for position in (1.,3.,5.,10.):
+            upright = sample(0.,position=position)
+            for bend in np.linspace(0.,1.,21):
+                joints = sample(float(bend),position=position)
+                for axis in (V(1,0,0),V(0,0,1)):
+                    self.assertLess((joints[7].mapVector(axis)-upright[7].mapVector(axis)).length(),1e-5)
+                elbow = joints[24].map(b)
+                wrist = joints[16].map(c)
+                shoulder = joints[2].map(a)
+                self.assertLess(elbow.z(),wrist.z()-.03)
+                self.assertLess((wrist-shoulder).length(),.95*((a-b).length()+(b-c).length()))
 
     def test_model_and_weights(self):
         model = Model()
@@ -167,6 +251,24 @@ class MotionTest(unittest.TestCase):
             image,_ = model.material(kind)
             if image is not None:
                 self.assertFalse(image.isNull())
+
+    def test_rouge_hair_keeps_crown_fixed_and_strands_free(self):
+        parts = [(k,v,idx) for k,v,_,_,idx in Model().meshes() if k in (3,17,18,19,20)]
+        self.assertEqual([k for k,_,_ in parts],[17])
+        kind,xyz,indices = parts[0]
+        ids,w = weights(kind,xyz,indices)
+        crown = xyz[:,2] > 1.61
+        self.assertTrue(crown.any())
+        self.assertTrue(np.all(ids[crown,0] == 4))
+        np.testing.assert_allclose(w[crown,0],1.)
+        strands = {5,6,26,27,28}
+        self.assertEqual(set(ids[w>0]),strands | {4})
+
+        body = sample(1.)[:5]
+        still,lagged = [pose(*body,0.,Fretting(),1.,lag,0.) for lag in (0.,12.)]
+        affected = {i for i,(a,b) in enumerate(zip(still,lagged))
+                    if not np.allclose(a.copyDataTo(),b.copyDataTo())}
+        self.assertEqual(affected,strands)
 
     def test_bow_preserves_both_grips_and_arm_lengths(self):
         for name in SHAPES:
@@ -203,8 +305,17 @@ class MotionTest(unittest.TestCase):
         self.assertNotIn((20,40),quiet_passages((beats,0,levels)))
 
     def test_step_clears_cabinet_and_preserves_leg_lengths(self):
-        boots = next(p for k,p,*_ in Model().meshes() if k==9)
+        meshes = {k:p for k,p,*_ in Model().meshes() if k in (9,21)}
+        boots = meshes[9]
+        cabinet = meshes[21] @ TO_SCREEN.T
+        left,front,_ = cabinet.min(axis=0)
+        right,back,_ = cabinet.max(axis=0)
+        np.testing.assert_allclose([left,front,right-left],
+                                   [CABINET_LEFT,CABINET_FRONT,CABINET_WIDTH],atol=.001)
         sole = boots[boots[:,0]>0]
+        contact = sole[sole[:,2]<.55] @ TO_SCREEN.T
+        self.assertTrue(np.all((contact[:,0]>left)&(contact[:,0]<right)))
+        self.assertTrue(np.all((contact[:,1]>front)&(contact[:,1]<back)))
         ground = boots[boots[:,0]<0,2].min()
         for step in np.linspace(0.,1.,51):
             root,straighten = stance_root(float(step),0.,0.,0.)
@@ -215,9 +326,9 @@ class MotionTest(unittest.TestCase):
                 self.assertLess((upper.map(b)-lower.map(b)).length(),1e-5)
                 self.assertLess((foot.map(c)-lower.map(c)).length(),1e-5)
             m = np.array(j[15].copyDataTo()).reshape(4,4)
-            x,y,z = (sole@m[:3,:3].T+m[:3,3]).T
-            # The side of the rotated cabinet follows x - y/3 = .104.
-            self.assertFalse(np.any((z<.543)&(x-y/3>.104)))
+            x,y,z = ((sole@m[:3,:3].T+m[:3,3]) @ TO_SCREEN.T).T
+            inside = (x>left)&(x<right)&(y>front)&(y<back)
+            self.assertFalse(np.any((z<.543)&inside))
             self.assertGreaterEqual(z.min(),ground-.001)
         self.assertAlmostEqual(z.min(),ground,places=3)
         mid = (LEGS[0][2]+j[15].map(LEGS[1][2]))*.5
@@ -426,6 +537,168 @@ class MotionTest(unittest.TestCase):
             self.assertEqual(len(steps),1)
         self.assertTrue(all(b-a>=32 for a,b in plan))
 
+    def test_lull_needs_a_sustained_return_and_ignores_pickup(self):
+        from metal_girl.rhythm import MIX_ROWS, WINDOW, storm_drops
+        delay = WINDOW/(2*RATE)
+        for period in (.40,.60,.78):
+            beats = np.arange(25)*period+delay
+            levels = np.zeros((MIX_ROWS,round(beats[-1]*50)+1))
+            j = round(8*period*50)
+            levels[[0,6,9,14],j:] = .9
+            levels[4,round(12*period*50):] = 3.
+            levels[25,j-5] = .95
+            levels[25,j::round(period*50)] = .8
+            levels[27,j] = 1.
+            grid = beats,0,levels
+            self.assertEqual(storm_drops(grid),{8:j/50+delay})
+            for row in (6,9,14,25):
+                muted = levels.copy()
+                muted[row] = 0.
+                self.assertFalse(storm_drops((beats,0,muted)))
+            fill = levels.copy()
+            fill[0,j+18:] = .25
+            self.assertFalse(storm_drops((beats,0,fill)))
+            levels[0,:j] = .88
+            self.assertFalse(storm_drops(grid))
+
+    def test_charlie_and_roxy_wind_up_on_the_same_clock(self):
+        from types import SimpleNamespace
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from metal_girl.stage import CharacterView
+        from metal_girl.rhythm import MIX_ROWS, WINDOW
+        app = QApplication.instance() or QApplication([])
+        token = threading.Event()
+        view = CharacterView(SimpleNamespace(analysis_cancel=token,signal_level=1.))
+        view.timer.stop()
+        self.addCleanup(view.close)
+        delay = WINDOW/(2*RATE)
+        beats = np.arange(25)*.5+delay
+        levels = np.zeros((MIX_ROWS,601))
+        levels[1] = 1.
+        levels[13] = -1.
+        levels[4,200:] = 3.
+        levels[[0,14],200:] = 1.
+        levels[25,200::25] = 1.
+        view.set_grid(token,(beats,0,levels))
+        view.set_audio_state('PLAY')
+        poses = []
+        for dt in (-.19, .04):
+            t = beats[8]+dt
+            view.render_position(t)
+            roxy,_ = view.rendered_drums.pose(t,view.phase,view.drum_activity,view.heavy)
+            poses.append([-m.mapVector(V(0,0,1)).y() for m in (view.joints[4],roxy[2])])
+            if dt<0.:
+                self.assertEqual(view.cue,'Общий замах')
+                self.assertFalse(view.pick)
+        self.assertTrue(np.all(np.subtract(poses[1],poses[0])>.4))
+
+    def test_idle_moves_the_body_but_keeps_both_grips_and_feet_planted(self):
+        from types import SimpleNamespace
+        from PySide6.QtWidgets import QApplication
+        from metal_girl.stage import CharacterView
+        app = QApplication.instance() or QApplication([])
+        view = CharacterView(SimpleNamespace())
+        view.timer.stop()
+        self.addCleanup(view.close)
+        for step in (0.,1.):
+            view.step = step
+            hips, shoulders, gaze = [], [], []
+            reference = None
+            for t in np.arange(0.,13.,.08):
+                view.render_idle(float(t))
+                joints = view.joints
+                hips.append(joints[0].map(V(*HIP)).x())
+                shoulders.append(joints[2].map(ARMS[0][0]).x())
+                gaze.append(view.expression[0])
+                relative = [(joints[7].inverted()[0]*joints[i]).copyDataTo() for i in (9,16)]
+                fixed = relative+[joints[i].copyDataTo() for i in (12,15)]
+                if reference is None:
+                    reference = fixed
+                np.testing.assert_allclose(fixed,reference,atol=1e-5)
+                for i,(a,b,c) in enumerate(LEGS):
+                    ankle = joints[12+3*i].map(c)
+                    self.assertLess((joints[0].map(a)-ankle).length(),(a-b).length()+(b-c).length())
+            self.assertGreater(np.ptp(hips),.02)
+            self.assertGreater(np.ptp(shoulders),.035)
+            self.assertGreater(np.ptp(gaze),.007)
+        view.set_audio_state('PAUSE')
+        saved = [joint.copyDataTo() for joint in view.joints]
+        view.animate()
+        self.assertEqual(saved,[joint.copyDataTo() for joint in view.joints])
+
+    def test_hand_prepares_before_confirmed_guitar_entry(self):
+        from types import SimpleNamespace
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from metal_girl.stage import CharacterView
+        app = QApplication.instance() or QApplication([])
+        token = threading.Event()
+        view = CharacterView(SimpleNamespace(analysis_cancel=token,signal_level=1.))
+        view.timer.stop()
+        self.addCleanup(view.close)
+        levels = np.zeros((30,801))
+        levels[:2] = 1.
+        levels[13] = -1
+        levels[14,100:] = 1.
+        levels[16] = np.arange(801)/50.+1.
+        levels[16,100:] -= 3.
+        view.set_grid(token,(np.arange(33)*.5,0,levels))
+        view.set_audio_state('PLAY')
+        tip = V(.023846,-.161401,1.183862)
+        def height(t):
+            view.render_position(t)
+            v = (view.joints[7].inverted()[0]*view.joints[9]).map(tip)
+            return v.z()-1.14-.37*(v.x()+.03)
+        at = view.pick_events[0]
+        self.assertLess(abs(height(at-.2)),.002)
+        self.assertGreater(height(at-.04),.003)
+        self.assertLess(height(at+.04),-.003)
+
+    def test_guitar_rests_while_drums_continue(self):
+        from types import SimpleNamespace
+        import threading
+        from PySide6.QtWidgets import QApplication
+        from metal_girl.stage import CharacterView
+        app = QApplication.instance() or QApplication([])
+        token = threading.Event()
+        view = CharacterView(SimpleNamespace(analysis_cancel=token, signal_level=1.))
+        view.timer.stop()
+        self.addCleanup(view.close)
+        view.set_audio_state('PLAY')
+        view.render_position(.1)
+        self.assertEqual(view.pick, 0.)  # No analysis yet, despite live audio.
+        beats = np.arange(33)*.5
+        levels = np.zeros((30,801))
+        levels[:2] = 1.
+        levels[13] = -1
+        levels[14,50:150] = levels[14,250:] = 1.
+        levels[25,::25] = 1.
+        view.set_grid(token,(beats,0,levels))
+        view.render_position(2.98)
+        self.assertEqual(view.pick, 1.)
+        view.render_position(3.02)
+        self.assertTrue(0. < view.pick < 1.)
+        hips = []
+        for t in np.arange(3.04,4.6,.02):
+            view.render_position(float(t))
+            if t>3.4:
+                hips.append(view.joints[0].map(V(*HIP)).x())
+        self.assertEqual(view.pick, 0.)
+        self.assertEqual(view.drum_activity, 1.)
+        self.assertIn('Ожидание гитары', view.diagnostics)
+        self.assertGreater(np.ptp(hips),.005)
+        self.assertTrue(view.drum_track.kicks[0].times)
+        # Seeking in either direction must restore the correct hand immediately.
+        view.set_audio_state('PAUSE')
+        view.on_seek(5.1+view.delay_ms/1000)
+        self.assertEqual(view.pick, 1.)
+        view.on_seek(4.98+view.delay_ms/1000)
+        self.assertEqual(view.pick, 0.)
+        view.set_audio_state('PLAY')
+        view.render_position(5.02)
+        self.assertTrue(0. < view.pick < 1.)
+
     def test_pause_freezes_every_joint_and_seek_previews_new_pose(self):
         from types import SimpleNamespace
         import threading
@@ -504,6 +777,18 @@ class MotionTest(unittest.TestCase):
             self.assertEqual(view.motion.state,'BENT_HEADBANG')
             self.assertEqual(view.motion.riff,held)
             self.assertEqual('Удержание' in view.diagnostics,held)
+
+    def test_new_bow_waits_for_recovery_and_next_template_bar(self):
+        m=DeepMotion()
+        windows=[(8,24),(32,64)]
+        for beat in np.arange(0.,45.,.05):
+            m.update(beat,windows,True,True,False)
+            if 24<=beat<36:
+                self.assertEqual(m.state,'ASCEND')
+        self.assertEqual(m.start,44)
+        self.assertEqual(m.state,'DESCEND')
+        m.update(44.5,windows,True,True,True)
+        self.assertEqual(m.start,44)
 
     def test_timing(self):
         motion = DeepMotion()

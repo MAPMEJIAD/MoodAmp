@@ -1,14 +1,44 @@
 """Charlie Rose GLB. The supplied export is a static, posed mesh."""
+from functools import lru_cache
 import json
 import struct
 
 import numpy as np
 from PySide6.QtGui import QImage
 
-from .paths import MODEL
+from .paths import ASSETS, MODEL
 
 # glTF Y-up -> stage Z-up. Face the player.
 AXES = np.array([[-.707107,0,-.707107],[-.707107,0,.707107],[0,1,0]],'f')
+
+
+# Cabinet coordinates in the horizontal plane of the stage camera.
+CAMERA_YAW = 28.
+CABINET_LEFT, CABINET_FRONT = .055, -.20
+CABINET_WIDTH = .775
+
+
+def _yaw(angle):
+    c,s = np.cos(np.radians(angle)),np.sin(np.radians(angle))
+    return np.array([[c,-s,0],[s,c,0],[0,0,1]],'f')
+
+
+TO_SCREEN = _yaw(CAMERA_YAW)
+# The grille normal in the export is (-.9479, .3187, 0). Align it with -Y.
+CABINET_ROTATION = _yaw(90.+np.degrees(np.arctan2(.3187,.9479))-CAMERA_YAW)
+CABINET_SHIFT = TO_SCREEN.T @ np.array([CABINET_LEFT+.41354,CABINET_FRONT-.10374,0.],'f')
+
+
+# Retain the original hairstyle if only the base GLB is installed.
+ROUGE_FILE = ASSETS / "charlie" / "rouge_hair.npz"
+
+
+@lru_cache(maxsize=1)
+def rouge_hair():
+    if not ROUGE_FILE.is_file():
+        return None
+    with np.load(ROUGE_FILE, allow_pickle=False) as data:
+        return dict(data)
 
 
 class Model:
@@ -29,6 +59,8 @@ class Model:
         return np.frombuffer(self.view(a['bufferView']),dtype).reshape(a['count'],-1)
 
     def material(self,i):
+        if i == 17 and (hair := rouge_hair()) is not None:
+            return QImage.fromData(hair["texture"].tobytes()), (1.,1.,1.)
         pbr = self.g['materials'][i]['pbrMetallicRoughness']
         if 'baseColorTexture' in pbr:
             t = self.g['textures'][pbr['baseColorTexture']['index']]
@@ -37,25 +69,60 @@ class Model:
         return None, tuple(v**(1/2.2) for v in pbr['baseColorFactor'][:3])
 
     def meshes(self):
+        hair = rouge_hair()
         for node in self.g['nodes']:
             if 'mesh' not in node:
                 continue
             offset = np.array(node.get('translation',[0,0,0]),'f')
             for prim in self.g['meshes'][node['mesh']]['primitives']:
+                # Replace the cap, twin tails and accessories with one draw call.
+                if hair is not None and prim['material'] in (3,17,18,19,20):
+                    if prim['material'] == 17:
+                        yield 17,hair['xyz'],hair['normals'],hair['uv'],hair['indices']
+                    continue
                 attr = prim['attributes']
                 pos = (self.array(attr['POSITION'])+offset) @ AXES.T
                 if prim['material'] == 0:
-                    yield cable(pos[0],pos[-1])
+                    yield cable(pos[0],CABINET_ROTATION @ pos[-1]+CABINET_SHIFT)
                     continue
                 normals = self.array(attr['NORMAL']) @ AXES.T
+                if prim['material']==21:
+                    pos = pos @ CABINET_ROTATION.T + CABINET_SHIFT
+                    normals = normals @ CABINET_ROTATION.T
+                elif prim['material']==1:
+                    # Keep both the outer feet of the cabinet and the boot on the plinth.
+                    pos += TO_SCREEN.T @ np.array([.16,-.09,0.],'f')
                 yield prim['material'],pos,normals,self.array(attr['TEXCOORD_0']),self.array(prim['indices']).ravel()
+
+def stage_hardware(xyz, normals, uv, indices):
+    """Collapse subpixel bevels on rigid, untextured guitar hardware only."""
+    # Snap coincident seams together, retaining separate normals for hard edges.
+    # Leave long faces (especially strings) and their shared endpoints intact.
+    cells = np.rint(xyz / .0005).astype(np.int64)
+    # Pack the three cell indices at a fixed 4.096 m stride per axis.
+    keys = cells @ [1,8192,8192**2]
+    faces = indices.reshape(-1,3)
+    long_faces = faces[(np.ptp(xyz[faces],axis=1) > .012).any(axis=1)]
+    fixed = np.isin(keys,np.unique(keys[long_faces]))
+    points = xyz.copy()
+    points[~fixed] = cells[~fixed] * .0005
+    a,b,c = points[faces].transpose(1,0,2)
+    keep = (a!=b).any(1) & (b!=c).any(1) & (a!=c).any(1)
+    used, remap = np.unique(faces[keep].ravel(),return_inverse=True)
+    return points[used], normals[used], uv[used], remap.astype(np.uint32)
+
 
 def cable(plug,socket):
     """Route the display model's airborne loops to the floor between the jacks."""
     from scipy.interpolate import CubicSpline
     controls = [plug,(-.45,-.099,.71),(-.46,-.08,.31),(-.42,-.071,.102),
-                (-.34,-.099,.069),(-.08,-.212,.069),(.088,-.41,.069),
-                (.26,-.483,.069),(.348,-.434,.11),(.34,-.401,.333),socket]
+                (-.34,-.099,.069),(-.18,-.21,.069)]
+    # Run around the left end and up to the socket on the rear panel.
+    route = [(-.06,-.30,.069),(.01,-.26,.069),(.02,-.08,.069),
+             (.024,.088,.069),(.15,.16,.069),(.55,.17,.069),
+             (.73,.16,.13),(.75,.16,.34)]
+    controls.extend(np.asarray(route) @ TO_SCREEN)
+    controls.append(socket)
     t = np.linspace(0,len(controls)-1,181)
     line = CubicSpline(np.arange(len(controls)),controls,bc_type='natural')(t)
     line[:,2] = np.maximum(line[:,2],.069)
@@ -100,6 +167,8 @@ LANDMARKS = [(-.013,-.176,1.18),(.145,-.20,1.19),
 
 
 def weights(kind,xyz,indices):
+    if kind == 17 and (hair := rouge_hair()) is not None:
+        return hair['ids'],hair['weights']
     x,y,z = xyz.T
     if kind >= 21 or kind == 1:
         # Separate the rigid instrument, cabinet and display base.
@@ -175,6 +244,12 @@ def weights(kind,xyz,indices):
             w[left,17+cKDTree(NAILS).query(xyz[left])[1]] = 1.
             w[left & (x>.17)] = 0.
             w[left & (x>.17),16] = 1.
+            # Blend the thumb pad and its detached nail as a unit. The
+            # opposite little finger relaxes independently of the pick grip.
+            thumb = np.linalg.norm(xyz-[.1876,-.1612,1.2479],axis=1)
+            pinky = np.linalg.norm(xyz-[.0182,-.1699,1.1663],axis=1)
+            influence(21,(1.-smooth(thumb,.011,.036))*smooth(x,.164,.181))
+            influence(29,(1.-smooth(pinky,.009,.031))*(1.-smooth(z,1.171,1.176)))
     order = np.argsort(-w,axis=1)[:,:4]
     w = np.take_along_axis(w,order,axis=1)
     w /= w.sum(axis=1,keepdims=True)

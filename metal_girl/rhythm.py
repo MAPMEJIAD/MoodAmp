@@ -8,14 +8,184 @@ import sys
 from zipfile import BadZipFile
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, uniform_filter1d
+from scipy.fft import rfft
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d, median_filter, uniform_filter1d
 from scipy.signal import correlate, find_peaks
 
-from . import separation
+from . import drum_transcription, separation
 
 RATE = 11000
 HOP = 110  # 100 observations per second
 WINDOW = 512
+
+
+# First 25 rows carry the original choreography. Four extra onset lanes are
+# for the kit only, so fast double kicks never change Charlie's groove.
+KIT = slice(25, 29)
+FILL = KIT.stop
+FRET_POSITION = FILL + 1
+MIX_ROWS = FRET_POSITION + 1
+STEM_ROWS = MIX_ROWS + len(separation.SOURCES)
+# Extended cymbal lanes follow the six stem meters.
+CYMBALS = slice(STEM_ROWS, STEM_ROWS + 4)  # closed, open, ride, crash
+
+
+def kit_hits(source, kick_strength):
+    """Estimate kick, snare, cymbal and tom attacks at the original 100 Hz."""
+    n = len(kick_strength)
+    result = np.zeros((4, n), dtype='f')
+    body, wire, high = source[10:13]
+    rms = source[2]
+    # Compare transient energy to the local noise floor, independently per band.
+    def attack(x):
+        rise = np.maximum(0, x - uniform_filter1d(x, 23))
+        return gaussian_filter1d(rise / (.034 + uniform_filter1d(rise, 240)), .8)
+
+    # A snare or tom also leaks into the bass bins during its attack.
+    # Require low-end energy to persist into the next two analysis frames.
+    tail = np.minimum(np.arange(n)+2, n-1)
+    ratio = source[3,tail]/(.08+source[7,tail])
+    kick_strength = kick_strength*np.clip((ratio-.125)/.28, 0, 1)
+    bass, mid, treble = map(attack, (body, wire, high))
+    gate = np.clip((gaussian_filter1d(rms, 3) - .0006)/.005, 0, 1)
+    # A snare has a low-mid body and a noisy high-frequency snap. A
+    # cymbal can coincide with a kick but should still have its own attack.
+    snare = np.sqrt(bass*mid) * np.clip(treble/1.5, 0, 1)
+    metal = treble * np.clip((treble+.15)/(mid+.25), .4, 1.4)
+    metal *= np.clip((high+.035)/(wire+.07), 0, 1)
+    tom = bass * np.clip((bass-mid*.7)/(bass+.25), 0, 1)
+    for lane, (signal, threshold, gap) in enumerate((
+            (kick_strength, .55, 7), (snare, 1.26, 10),
+            (metal, 1.32, 8), (tom, 1.45, 11))):
+        signal = signal * gate
+        peaks, _ = find_peaks(signal, height=threshold, distance=gap, prominence=threshold*.6)
+        result[lane, peaks//2*2] = np.clip(signal[peaks]/(threshold*3.2), .3, 1)
+    # Only assign a second hand to a concurrent cymbal if the high
+    # band dominates the snare. Avoid counting bass harmonics as toms.
+    near_snare = maximum_filter1d(result[1], 9) > 0
+    bright = maximum_filter1d(high, 7) > 1.16*maximum_filter1d(wire, 7)
+    result[2, near_snare & ~bright] = 0
+    result[3, near_snare | (maximum_filter1d(result[0], 9) > 0)] = 0
+    return result
+
+
+def snare_runs(source, kit):
+    """Short runs of evenly spaced, broad-band impacts, before 50 Hz thinning."""
+    body, wire, high = source[10:13]
+    snap = np.sqrt(wire*high)
+    attack = np.cbrt(np.minimum(body,2*snap)*snap**2)
+    ref = max(.055, np.percentile(attack,95))
+    peaks = find_peaks(attack, height=ref*1.12, distance=7, prominence=ref*.43)[0]
+    peaks = peaks[source[2,peaks]>.003]
+    result = np.zeros_like(attack)
+    kicks = maximum_filter1d(kit[0],7)>.5
+    snares = maximum_filter1d(kit[1],7)>.35
+    for i in range(len(peaks)-4):
+        start = peaks[i]
+        if result[start//2*2]:
+            continue
+        step = peaks[i+1]-start
+        if not 8<=step<=22:
+            continue
+        run = [start,peaks[i+1]]
+        miss = 0
+        for p in peaks[i+2:i+26]:
+            gap = p-run[-1]
+            multiple = round(gap/step)
+            if multiple not in (1,2) or abs(gap-step*multiple)>max(1.6,.14*step):
+                break
+            if multiple==2 and miss==2:
+                break
+            miss += multiple-1
+            run.append(p)
+            step = (p-start)/(len(run)-1+miss)
+        if len(run)<5 or run[-1]-start>240:
+            continue
+        # Repeated bass-driven grooves are not fills. Allow a staggered
+        # entrance straight out of a break, even with kick accents.
+        entrance = i<2 or start-peaks[i-2] > 95
+        if kicks[run].mean()>.65 or (not entrance and (kicks[run].mean()>.35 or miss>1)):
+            continue
+        if snares[run].sum()<3:
+            continue
+        strength = attack[run]/ref
+        if np.mean(strength)<1.4 or (strength>1.55).sum()<2:
+            continue
+        # Include slower pickup strokes only when the snare is audible.
+        for p in reversed(peaks[max(0,i-3):i]):
+            gap = run[0]-p
+            mult = round(gap/step)
+            if (result[p//2*2] or not snares[p] or kicks[p] or mult not in (1,2,3)
+                    or abs(gap-mult*step)>3 or attack[p]<1.5*ref):
+                break
+            run.insert(0,p)
+        # Leave space for the landing crash. Don't promote isolated weak
+        # guitar transients in the rests before or after a roll.
+        if not snares[run[-1]] and run[-1]-run[-2]>1.5*step:
+            run.pop()
+        run = [p for j,p in enumerate(run) if snares[p] or attack[p]>1.2*ref or
+               (0<j<len(run)-1 and run[j+1]-run[j-1]<2.5*step)]
+        if len(run)<5:
+            continue
+        result[np.array(run)//2*2] = np.clip(attack[run]/(2.*ref),.45,1.)
+    return result
+
+
+def guitar_pitch(frames, rms):
+    """Dominant register, not chord recognition. Zero means no reliable pitch."""
+    # Test half-semitone candidates from drop tunings up through lead notes.
+    # A harmonic stack should stand out above the gaps between its partials.
+    size = 2048
+    roots = 55.*2.**(np.arange(91)/24.)
+    bins = roots[:,None]*size/RATE
+    partials = np.arange(1,7)
+    harmonic = np.rint(bins*partials).astype(int)
+    between = np.rint(bins*(partials-.5)).astype(int)
+    weights = np.array([1.,.82,.64,.50,.40,.32],dtype='f')
+    window = np.hanning(WINDOW).astype('f')
+    # Evaluate at 25 Hz. Bound memory even when given a whole track.
+    pitch = np.zeros(len(frames[::4]),dtype='f')
+    for start in range(0,len(pitch),160):
+        block = frames[4*start:4*(start+160):4]
+        mag = np.abs(rfft(block*window,n=size,axis=1))
+        ridge = mag[:,harmonic]
+        gaps = mag[:,between]
+        score = ((ridge-.72*gaps)*weights).sum(axis=2)
+        # Avoid locking to a subharmonic of two simultaneously played notes.
+        score *= .6+.4*np.minimum(1.,ridge[:,:,0]/(.25*ridge.max(axis=2)+1e-6))
+        best = score.argmax(axis=1)
+        idx = np.arange(len(block))
+        strength = score[idx,best]
+        # Reject broadband transients and avoid assigning a note to silence.
+        peak = mag[:,10:146].max(axis=1)
+        floor = mag[:,10:250].mean(axis=1)
+        valid = ((rms[4*start:4*(start+160):4]>.0004) &
+                 (peak>3.1*floor) & (strength>.65*peak))
+        pitch[start:start+len(block)] = np.where(valid,roots[best],0.)
+    return np.repeat(pitch,4)[:len(frames)]
+
+
+def fret_positions(pitch, present):
+    """Build a seekable 100 Hz slide curve. Keep the last grip through gaps."""
+    # Compress several strings' worth of pitch into the reachable neck span.
+    # These are visual positions, not a transcription or an assumed tuning.
+    raw = np.clip(1.+4.*np.log2(np.maximum(pitch,65.)/65.),1.,10.)
+    valid = (pitch>0) & (present>0)
+    # Median before quantization suppresses brief octave errors. Reject
+    # isolated detections and keep the hand where it is on ambiguous audio.
+    notes = median_filter(np.where(valid,raw,0.),size=17,mode='nearest')
+    target = np.full(len(notes),3.,dtype='f')
+    current = None
+    known = valid & (notes>0)
+    for i in np.flatnonzero(known):
+        if current is None or abs(notes[i]-current)>.8:
+            current = round(float(notes[i]))
+        target[i] = current
+    indices = np.maximum.accumulate(np.where(known,np.arange(len(notes)),0))
+    held = median_filter(target[indices],size=21,mode='nearest')
+    # A causal slide starts on the note, never halfway through a silent gap.
+    window = np.hanning(23)
+    return np.convolve(np.pad(held,(22,0),mode='edge'),window/window.sum(),mode='valid')
 
 
 def features(audio):
@@ -51,12 +221,15 @@ def features(audio):
     residual = upper.sum(1)-(upper @ harmonic[:,32:].astype('f').T).max(1)
     tonal = (np.clip((count-2)/4,0,1)*np.clip(extra/2,0,1)
              *np.clip(residual,0,1))
-    return np.stack((bass, attacks, rms, low, grit, chord, pick, body, edge, tonal)).astype('f')
+    # 170–390 Hz drum body, 1.1–2.9 kHz snare wires, 3.9–5.5 kHz cymbals.
+    bands = (flux[:, 8:19].mean(1), flux[:, 52:135].mean(1), flux[:, 181:].mean(1))
+    return np.stack((bass, attacks, rms, low, grit, chord, pick, body, edge, tonal, *bands,
+                     guitar_pitch(frames,rms))).astype('f')
 
 
 def guitar_activity(data, isolated=False):
     """100 Hz presence, signed picking motion and time since last attack."""
-    bass, _, rms, low, grit, chord, pick, body, edge, tonal = data
+    bass, _, rms, low, grit, chord, pick, body, edge, tonal = data[:10]
     if isolated:
         evidence = np.clip(rms/max(.0005,np.percentile(rms,90)*.045),0,1)
     else:
@@ -275,6 +448,50 @@ def _riff_change(grid, beat):
     if change < 8 or change < variation+1 or fewer < 3 or (longer < .2 and drop < .13):
         return 0.
     return change-variation + .5*fewer
+
+
+def storm_drops(grid):
+    """Match a lull to a sustained heavy return. Keys are beats, values seconds."""
+    beats,offset,levels = grid
+    if len(levels)<KIT.stop:
+        return {}
+    delay = WINDOW/(2*RATE)
+    drops = {}
+    for i in range(offset+4,len(beats)-8,4):
+        period = (beats[i+4]-beats[i])/4
+        center = round((beats[i]-delay)*50)
+        radius = round(min(.20,.30*period)*50)
+        lo = max(0,center-radius)
+        kicks = levels[25,lo:center+radius+1]
+        if not len(kicks) or kicks.max()<.35:
+            continue
+        # Prefer the full-band downbeat over a slightly louder pickup.
+        proximity = abs(np.arange(len(kicks))+lo-center)/max(1,radius)
+        score = kicks+.32*levels[27,lo:lo+len(kicks)]-.35*proximity
+        j = lo+int(np.argmax(np.where(kicks>=.35,score,-1.)))
+        # Measure the lull before the pickup and the attack independently.
+        span = round(50*min(1.6,2.5*period))
+        quiet = levels[0,max(0,j-span):j-5]
+        if len(quiet)<12 or quiet.mean()>.58 or np.mean(quiet<.60)<.70:
+            continue
+        end = round(beats[i+4]*50)
+        first = levels[:,j:end]
+        following = levels[:,end:round(beats[i+8]*50)]
+        if first.shape[1]<20 or not following.shape[1]:
+            continue
+        if first[0,:18].mean()-quiet.mean()<.28 or first[0].mean()-quiet.mean()<.24:
+            continue
+        # Both bars need distorted guitar and continuing percussion.
+        def heavy(bar):
+            return (bar[0].mean()>=.72 and bar[14].mean()>=.65 and
+                    bar[6].mean()>=.65 and bar[9].mean()>=.58 and
+                    np.count_nonzero(bar[KIT].max(axis=0)>.3)>=3)
+        if not heavy(first) or not heavy(following):
+            continue
+        if (following[4]>=3).mean()<.65:
+            continue
+        drops[i-offset] = j/50+delay
+    return drops
 
 
 def deep_windows(grid):
@@ -525,6 +742,7 @@ def beat_map(data, complete=True, stem=None, drums=None):
     nod, modes, hits, scores = arrangement(beats, offset, intensity, density, grit, low, bass)
     source = data if stem is None else stem
     guitar = guitar_activity(source, stem is not None)
+    position = fret_positions(source[13], guitar[0])
     details = deep_plan(beats, offset, source, modes, hits, scores, complete)
     strength = bass * np.clip(low/(uniform_filter1d(low,55)+.4)-1,0,3)
     candidates,_ = find_peaks(strength,height=.45,distance=14,prominence=.35)
@@ -536,13 +754,16 @@ def beat_map(data, complete=True, stem=None, drums=None):
     transients,_ = find_peaks(snap, height=2.1, distance=18, prominence=1.5)
     drum = np.zeros(n)
     drum[transients//2*2] = snap[transients]
+    percussion = drums if drums is not None and np.max(drums[2]) > .001 else data
+    kit = kit_hits(percussion, strength)
+    fills = snare_runs(percussion, kit)
     rest, restart = musical_stops(rms)
     breakdown, impact = breakdowns(beats[offset::4], source[5], guitar, details,
                                     candidates[strength[candidates] >= 1.1])
     return (beats / 100 + WINDOW / (2 * RATE), int(offset),
             np.vstack((intensity, active, density, nod, modes, details, guitar,
                        kicks, np.full(n,stem is not None), rest, restart,
-                       breakdown, impact, drum))[:, ::2].astype('f'))
+                       breakdown, impact, drum, kit, fills, position))[:, ::2].astype('f'))
 
 
 def _decode_features(ffmpeg, path, cancel, preview=None):
@@ -573,7 +794,7 @@ def _decode_features(ffmpeg, path, cancel, preview=None):
 
 def _track_features(track, frames, cancel):
     """Match the mix's 100 Hz FFT grid, including the last partial chunk."""
-    result = np.empty((10, frames), dtype='f')
+    result = np.empty((14, frames), dtype='f')
     for start in range(0, frames, 600):
         if cancel.is_set():
             return None
@@ -592,7 +813,7 @@ def _separated_map(mix, tracks, cancel, sidecar=None):
     if cancel.is_set():
         return None
     beats, offset, levels = beat_map(mix, stem=guitar, drums=drums)
-    # Diagnostic rows 25..30, RMS of the six mono analysis channels at 50 Hz.
+    # Diagnostic rows after the mix, RMS of the six mono analysis channels at 50 Hz.
     meters = []
     for track in tracks[:samples].T:
         if cancel.is_set():
@@ -625,31 +846,43 @@ def _save_grid(path, result):
         print(f'Rhythm cache: {exc}', file=sys.stderr)
 
 
-def analyze(ffmpeg, path, cancel, publish, *, demucs=False, report=lambda message: None):
+def analyze(ffmpeg, path, cancel, publish, *, demucs=False, neural_kit=False, report=lambda message: None):
     """Publish a playable Classic grid first, then optionally refine it offline."""
     src = Path(path)
     stat = src.stat()
     sidecar = src.with_suffix('.guitar.wav')
     isolated = sidecar.is_file()
     stamp = sidecar.stat().st_mtime_ns if isolated else 0
-    key = hashlib.sha256(f'v11:{src.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{stamp}'.encode()).hexdigest()
+    key = hashlib.sha256(f'v14:{src.resolve()}:{stat.st_size}:{stat.st_mtime_ns}:{stamp}'.encode()).hexdigest()
     folder = separation.CACHE / 'beats'
     cache = folder / (key + '.npz')
     enhanced = folder / f'{key}-{separation.MODEL}-v1.npz'
     if cancel.is_set():
         return
-    if demucs:
-        ready = _read_grid(enhanced, 25 + len(separation.SOURCES))
+    kit_cache = enhanced.with_stem(enhanced.stem+'-adtof-oaf-v2')
+    neural_kit = demucs and neural_kit
+    suffix = ' · гитара из WAV' if isolated else ''
+    if neural_kit:
+        ready = _read_grid(kit_cache, CYMBALS.stop)
         if ready is not None:
             if not cancel.is_set():
                 publish(ready)
-                report('Demucs · кэш' + (' · гитара из WAV' if isolated else ''))
+                report('Demucs + ADTOF + OaF · кэш'+suffix)
+            return
+    run_model = demucs and separation.available()
+    run_kit = neural_kit and run_model and drum_transcription.available()
+    fallback = ' · модели ударных недоступны' if neural_kit and not run_kit else ''
+    ready = _read_grid(enhanced, STEM_ROWS) if demucs else None
+    if ready is not None:
+        if not cancel.is_set():
+            publish(ready)
+            report('Demucs · кэш'+suffix+fallback)
+        if not run_kit or cancel.is_set():
             return
 
-    classic = _read_grid(cache, 25)
-    if classic is not None and not cancel.is_set():
+    classic = ready if ready is not None else _read_grid(cache, MIX_ROWS)
+    if ready is None and classic is not None and not cancel.is_set():
         publish(classic)
-    run_model = demucs and separation.available()
     data = stem = None
     if classic is None or run_model:
         preview = publish if classic is None and not isolated else None
@@ -680,18 +913,45 @@ def analyze(ffmpeg, path, cancel, publish, *, demucs=False, report=lambda messag
         return
     samples = (data.shape[1]-1)*HOP + WINDOW
     try:
-        separated = separation.separate(ffmpeg, src, RATE, samples, cancel, report)
-        if separated is None or cancel.is_set():
-            return
-        tracks, device = separated
-        report(f'{device} · уточнение ритма')
-        result = _separated_map(data, tracks, cancel, stem)
+        with tempfile.TemporaryDirectory(prefix='moodamp-kit-') as tmp:
+            drum_path = Path(tmp)/'drums.f32' if run_kit else None
+            separated = separation.separate(ffmpeg, src, RATE, samples, cancel, report, drum_path)
+            if separated is None or cancel.is_set():
+                return
+            tracks, device = separated
+            from .bass_analysis import bass_events
+            try:
+                bass_events(src,ffmpeg,cancel,tracks[:,2],RATE)
+            except (OSError,ValueError) as exc:
+                print(f"Bass analysis: {exc}",file=sys.stderr)
+            report(f'{device} · уточнение ритма')
+            result = ready if ready is not None else _separated_map(data, tracks, cancel, stem)
+            if result is None or cancel.is_set():
+                return
+            if ready is None:
+                _save_grid(enhanced, result)
+            if run_kit and not cancel.is_set():
+                try:
+                    kit = drum_transcription.transcribe(drum_path, result[2].shape[1],
+                                                       WINDOW/(2*RATE), cancel, report)
+                    if kit is None or cancel.is_set():
+                        return
+                    levels = np.vstack((result[2], kit[5:]))
+                    levels[KIT.start:FILL+1] = kit[:5]
+                    result = result[0], result[1], levels
+                    _save_grid(kit_cache, result)
+                    device += ' + ADTOF + OaF'
+                except Exception as exc:
+                    # Optional native runtimes have their own exception types.
+                    # Never discard a usable Demucs grid or cache it as neural.
+                    print(f'ADTOF/OaF: {exc}', file=sys.stderr)
+                    fallback = ' · ошибка ADTOF/OaF, обычные ударные'
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         if not cancel.is_set():
             print(f'Demucs: {exc}', file=sys.stderr)
             report(f'Classic · ошибка Demucs · {str(exc)[:65]}')
         return
-    if result is not None and not cancel.is_set():
-        publish(result)
-        _save_grid(enhanced, result)
-        report(f'{device} · готово' + (' · гитара из WAV' if stem is not None else ''))
+    if not cancel.is_set():
+        if result is not ready:
+            publish(result)
+        report(f'{device} · готово'+suffix+fallback)

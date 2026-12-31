@@ -17,11 +17,6 @@ SHAPES = {
     **{f'Barre {n}': (n,(0,0),(1,3),(2,5),(2,4)) for n in (1,3,5)},
     **{f'Rest {n}': (n,(0,-4),(1,-3),(2,-2),(2,-1)) for n in (1,3,5)}
 }
-PHRASES = (('Em','Am','Em','E'), ('E5','F5','G5','A5'),
-           ('Em','G5','A','Barre 3','Am','E','Barre 1','A5'),
-           ('E5','G5','F5','E5','A5','Barre 5','G5','F5'),
-           ('A5','G5','Barre 3','E5','F5','Barre 1'))
-
 # Rest basis from TELEP_col. X crosses strings, Y points toward the nut.
 BASIS = Matrix(.4698,.8113,-.3480,-.196, -.4476,-.1209,-.8860,-.1724,
                -.7609,.5720,.3063,.7604, 0,0,0,1)
@@ -57,27 +52,39 @@ def shape(name):
 
 
 class Fretting:
-    def __init__(self):
-        self.name = 'Rest 3'
-        self.source = self.target = self.params = shape(self.name)
-        self.start = -100.
-        self.slot = None
-        self.lift = 0.
+    grip = tuple(shape('G5'))
 
-    def update(self, beat, section, deep, attacks, hold, attack=True):
-        length = 8 if deep or section == 0 else 4 if section in (1,2) or hold>.68 else 2 if attacks<3 else 1
-        key = (section, deep, math.floor(beat/length))
-        if attack and (self.slot != key or self.name.startswith('Rest')):
-            choices = PHRASES[section]
-            new = choices[key[2] % len(choices)]
-            if new != self.name:
-                self.source, self.target = self.params, shape(new)
-                self.name, self.start = new, beat
-            self.slot = key
-        u = (beat-self.start)/.68
-        self.lift = smooth(u/.23)*(1-smooth((u-.72)/.28))
-        self.params = [a+(b-a)*smooth((u-(.15 if i<2 else .26))/.59)
-                       for i,(a,b) in enumerate(zip(self.source,self.target))]
+    def __init__(self):
+        self.name = 'Покой'
+        self.params = shape('Rest 3')
+        self.position = None
+        self.lift = 0.
+        self.releases = None
+
+    def follow(self, position, lift):
+        """One neutral grip sliding over the neck, independent of chord names."""
+        self.position = min(10.,max(1.,position))
+        self.name = f'Лад ≈ {round(self.position)}'
+        self.lift = min(1.,max(0.,lift))
+        # Keep the existing finger controls. Relax the grip during a slide.
+        self.params = self.grip
+        self.releases = None
+
+    def voice(self,previous,nxt,u):
+        def form(note):
+            if note.technique in ('lead','tremolo'):
+                return shape('Am' if note.string<=4 else 'Em')
+            return shape('A' if note.string<=4 else 'G5')
+        a,b = form(previous),form(nxt)
+        self.params = list(a)
+        self.releases = []
+        for i in range(4):
+            k = 2+4*i
+            v = smooth((u-.045*i)/.86)
+            held = previous.fret==nxt.fret and a[k]==b[k] and a[k+3]==b[k+3]
+            self.releases.append(0. if held else math.sin(math.pi*v)*(.4+.6*self.lift))
+            for j in (k,k+3):
+                self.params[j] += (b[j]-a[j])*v
 
     def matrices(self, guitar):
         shift,angle,*digits = self.params
@@ -267,7 +274,7 @@ class DeepMotion:
         a,b = self.cycles[j-1:j+1]
         return math.cos(math.tau*(pos-a)/(b-a))
 
-    def update(self, beat, windows, playing, strong, seek, riff_starts=()):
+    def update(self, beat, windows, playing, strong, seek, riff_starts=(), drops=()):
         if seek:
             self.reset()
         if self.state != 'NORMAL' and beat >= self.end+3:
@@ -281,6 +288,11 @@ class DeepMotion:
                 if (not riff and self.end <= start < self.end+6
                         and start+16 < stop and start+16 in self.phrase_starts):
                     start += 16
+                # Finish the ascent and recovery first. A different phrase
+                # that arrived during them can still use its next full bar.
+                # Never replay the tail of the phrase we just completed.
+                if not riff and self.end-self.up <= start < self.end:
+                    start += 4*math.ceil((self.end+6-start)/4)
                 if beat < start-3 or start < self.end+6:
                     continue
                 entry = 1. if riff else self.down
@@ -294,11 +306,11 @@ class DeepMotion:
                         self.end = end
                         continue
                 else:
-                    if beat >= stop or (not playing and not riff):
+                    if beat >= stop or (not playing and not riff and start not in drops):
                         continue
                     # A late analysis must not jump straight into a fold.
                     if beat > start-2.85:
-                        start = math.ceil(beat+3)
+                        start += 4*math.ceil((beat+3-start)/4)
                     if stop-start < entry+4*self.minimum:
                         continue
                 self.start = start
@@ -315,7 +327,7 @@ class DeepMotion:
             return
         if beat < self.start:
             self.state = 'PREPARE'
-        elif self.state == 'PREPARE' and not playing and not seek and not self.riff:
+        elif self.state == 'PREPARE' and not playing and not seek and not self.riff and self.start not in drops:
             self.cancelled = True
             self.rise, self.end = beat-self.up, beat
             self.reason = 'гитара стихла до наклона'

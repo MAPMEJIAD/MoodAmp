@@ -260,11 +260,12 @@ void main(){
         if not self.paused:
             self.pending_seek = None
         if state == 'READY':
-            self.grid = None
+            self.grid = self.timeline = None
 
     def set_grid(self, token, grid):
         if token is self.engine.analysis_cancel and not token.is_set():
             self.grid = grid
+            self.timeline = getattr(grid,'timeline',None)
             levels = grid[2]
             self.motion.frame_delay = WINDOW/(2*RATE)
             self.motion.transients = ([i/50+self.motion.frame_delay for i in np.flatnonzero(levels[24])]

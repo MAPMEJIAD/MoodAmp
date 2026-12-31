@@ -40,7 +40,7 @@ def download_weights():
         os.replace(part, WEIGHTS)
 
 
-def separate(ffmpeg, path, rate, samples, cancel, report):
+def separate(ffmpeg, path, rate, samples, cancel, report, drum_path=None):
     """Return aligned mono tracks and the device actually used, or None on cancel."""
     decode = [ffmpeg, '-nostdin', '-v', 'error', '-i', str(path), '-vn',
               '-ac', '2', '-ar', '44100', '-f', 'f32le', 'pipe:1']
@@ -50,6 +50,8 @@ def separate(ffmpeg, path, rate, samples, cancel, report):
         log = Path(tmp) / 'worker.log'
         command = [str(PYTHON), '-I', '-B', str(WORKER), str(WEIGHTS), SHA256,
                    str(output), str(rate), ','.join(SOURCES)]
+        if drum_path is not None:
+            command.append(str(drum_path))
         device_used = 'Demucs'
         fallback = False
         report('Demucs · загрузка модели')

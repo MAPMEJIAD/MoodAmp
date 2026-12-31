@@ -7,21 +7,25 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QLabel, QPushButton,
+    QApplication, QMainWindow, QWidget, QLabel, QPushButton, QCheckBox,
     QFileDialog, QFormLayout, QVBoxLayout, QHBoxLayout, QComboBox,
     QMessageBox, QSpinBox, QDialog, QDoubleSpinBox
 )
 
-from . import separation
-from .amplifier import Amp
+from . import drum_transcription, separation
+from .amplifier import Amp, ConcertDock
 from .audio import AudioEngine, BANDS
 from .stage import CharacterView
+from .rhythm import CYMBALS, FILL, KIT, MIX_ROWS, RATE, WINDOW
+from .mike import DoomerView
+from .chooser import CharacterChooser
+from .camera_panel import CameraPanel
 
 
 class SonyStyle(QMainWindow):
-    def __init__(self):
+    def __init__(self, character="charlie"):
         super().__init__()
-        self.setWindowTitle("Charlie Rose  •  Gothic Amplifier")
+        self.character = character
         self.setMinimumSize(1080, 700)
         self.resize(1200, 800)
         self.engine = AudioEngine()
@@ -33,10 +37,10 @@ class SonyStyle(QMainWindow):
         self.engine.state_changed.connect(self.update_state)
         self.engine.error.connect(self.show_error)
         self.engine.levels_changed.connect(self.amp.set_levels)
-        self.engine.rhythm_ready.connect(self.girl_view.set_grid)
+        self.engine.rhythm_ready.connect(self.set_grid)
+        self.engine.bass_ready.connect(self.charlie.set_bass)
         self.engine.analysis_changed.connect(self.show_analysis_status)
-        self.engine.state_changed.connect(self.girl_view.set_audio_state)
-        self.engine.seeked.connect(self.girl_view.on_seek)
+        self.engine.seeked.connect(self.on_seek)
         self.clock_timer = QTimer(self)
         self.clock_timer.timeout.connect(self.update_clock)
         self.clock_timer.start(1000)
@@ -46,17 +50,29 @@ class SonyStyle(QMainWindow):
         root = QWidget()
         root.setObjectName("root")
         self.setCentralWidget(root)
-        view = CharacterView
-        doomer = '--doomer' in sys.argv
-        if doomer:
-            from .mike import DoomerView
-            view = DoomerView
-            self.setWindowTitle("Doomer  •  Ритм")
-        self.girl_view = view(self.engine)
-        self.girl_view.setParent(root)
-        QApplication.instance().aboutToQuit.connect(self.girl_view.shutdown)
-        self.panel = QWidget(root) if doomer else root
+        doomer = self.character == "doomer"
+        self.charlie = CharacterView(self.engine)
+        self.doomer = DoomerView(self.engine)
+        self.views = {"charlie": self.charlie, "doomer": self.doomer}
+        self.girl_view = self.views[self.character]
+        self.frozen_views = set()
+        for view in self.views.values():
+            if view is self.girl_view:
+                view.setParent(root)
+            else:
+                # Qt can initialize hidden GL children when the window opens.
+                # Attach the second view only when the user selects it.
+                view.timer.stop()
+        QApplication.instance().aboutToQuit.connect(self.shutdown_views)
+        self.panel = QWidget(root)
         self.amp = Amp(self.panel, BANDS, doomer=doomer)
+        self.dock = ConcertDock(root,self.amp,self.charlie)
+        self.dock_key = QShortcut(QKeySequence("F3"),self)
+        self.dock_key.activated.connect(self.dock.toggle)
+        self.doomer.attach_panel(self.panel)
+        self.amp.character.clicked.connect(self.choose_character)
+        self.character_key = QShortcut(QKeySequence("F2"), self)
+        self.character_key.activated.connect(self.choose_character)
         self.preferences = QDialog(self)
         self.preferences.setWindowTitle("Настройки")
         self.preferences.setMinimumWidth(365)
@@ -79,24 +95,24 @@ class SonyStyle(QMainWindow):
         self.sync_delay.setSuffix(" ms")
         self.sync_delay.setToolTip("Плюс — движение позже, минус — раньше. 0 — без поправки.")
         self.settings = QSettings("SonyEqualizer", "Dance")
-        if not doomer:
-            self.environment = QComboBox()
-            self.environment.addItems(["Готическая сцена", "Студия"])
-            self.environment.setCurrentIndex(int(self.settings.value("studio", False, type=bool)))
-            self.environment.currentIndexChanged.connect(self.change_environment)
-            self.girl_view.concert = self.environment.currentIndex() == 0
-            form.addRow("Окружение", self.environment)
-            self.lighting = QComboBox()
-            self.lighting.addItems(["Прожекторы", "Концертный свет"])
-            self.lighting.setToolTip("Концертный свет меняет яркость всей сцены в такт ударным.")
-            self.lighting.setCurrentIndex(int(self.settings.value("live_lighting", False, type=bool)))
-            self.lighting.setEnabled(self.girl_view.concert)
-            self.girl_view.live_lighting = bool(self.lighting.currentIndex())
-            self.girl_view.cabinet_light.connect(self.amp.set_lighting)
-            self.lighting.currentIndexChanged.connect(self.change_lighting)
-            form.addRow("Освещение", self.lighting)
+        self.environment = QComboBox()
+        self.environment.addItems(["Готическая сцена", "Студия"])
+        self.environment.setCurrentIndex(int(self.settings.value("studio", False, type=bool)))
+        self.environment.currentIndexChanged.connect(self.change_environment)
+        self.charlie.concert = self.environment.currentIndex() == 0
+        form.addRow("Окружение", self.environment)
+        self.lighting = QComboBox()
+        self.lighting.addItems(["Прожекторы", "Концертный свет"])
+        self.lighting.setToolTip("Концертный свет меняет яркость всей сцены в такт ударным.")
+        self.lighting.setCurrentIndex(int(self.settings.value("live_lighting", False, type=bool)))
+        self.lighting.setEnabled(self.charlie.concert)
+        self.charlie.live_lighting = bool(self.lighting.currentIndex())
+        self.charlie.cabinet_light.connect(self.amp.set_lighting)
+        self.lighting.currentIndexChanged.connect(self.change_lighting)
+        form.addRow("Освещение", self.lighting)
         self.sync_delay.setValue(self.settings.value("delay_ms", 0, type=int))
-        self.girl_view.delay_ms = self.sync_delay.value()
+        for view in self.views.values():
+            view.delay_ms = self.sync_delay.value()
         self.sync_delay.valueChanged.connect(self.change_delay)
         form.addRow("Задержка движений", self.sync_delay)
         self.clock = QLabel("--:--")
@@ -126,16 +142,13 @@ class SonyStyle(QMainWindow):
         self.preferences_key.activated.connect(self.toggle_diagnostics)
         debug.clicked.connect(self.toggle_diagnostics)
         form.addRow(debug)
-        self.camera = None
-        if not doomer:
-            from .camera_panel import CameraPanel
-            self.camera = CameraPanel(self.girl_view,self.settings)
-            form.addRow(self.camera)
-            self.preferences.finished.connect(lambda _: self.camera.reset_stage())
+        self.camera = CameraPanel(self.charlie,self.settings)
+        form.addRow(self.camera)
+        self.preferences.finished.connect(lambda _: self.camera.reset_stage())
         self.monitor = QDialog(self)
         self.monitor_key = QShortcut(QKeySequence("F8"), self.monitor)
         self.monitor_key.activated.connect(self.monitor.close)
-        self.monitor.setWindowTitle("Metal Girl · Диагностика ритма")
+        self.monitor.setWindowTitle("MoodAmp 2.1 · Диагностика ритма")
         self.monitor.setStyleSheet("background:#111415;color:#ff995b;font:14px Consolas;")
         panel = QVBoxLayout(self.monitor)
         self.readout = QLabel()
@@ -143,11 +156,13 @@ class SonyStyle(QMainWindow):
         panel.addWidget(self.readout)
         analysis = QHBoxLayout()
         self.analyzer = QComboBox()
-        self.analyzer.addItems(["Classic", "Hybrid · Demucs"])
-        self.analyzer.setToolTip("Hybrid уточняет гитару и ударные в фоне. Звук остаётся исходным.")
+        self.analyzer.addItems(["Classic", "Hybrid · Demucs", "Demucs + ADTOF + OaF"])
+        self.analyzer.setToolTip("Hybrid выделяет инструменты. ADTOF и OaF уточняют партию барабанщицы.\n"
+                                 "Оба режима работают в фоне. Звук остаётся исходным.")
         enabled = self.settings.value("demucs", separation.available(), type=bool)
-        self.analyzer.setCurrentIndex(int(enabled))
-        self.engine.set_demucs(enabled)
+        kit = enabled and self.settings.value("neuralDrums", drum_transcription.available(), type=bool)
+        self.analyzer.setCurrentIndex(int(enabled) + int(kit))
+        self.engine.set_demucs(enabled, kit)
         self.analyzer.currentIndexChanged.connect(self.change_analyzer)
         analysis.addWidget(self.analyzer)
         self.analysis_status = QLabel("Ожидание трека")
@@ -158,6 +173,20 @@ class SonyStyle(QMainWindow):
         self.stem_levels = QLabel()
         self.stem_levels.hide()
         panel.addWidget(self.stem_levels)
+        self.kit_levels = QLabel()
+        self.kit_levels.setToolTip("Сила обнаруженных ударов за 160 мс, до распределения по рукам")
+        self.kit_levels.hide()
+        panel.addWidget(self.kit_levels)
+        self.charlie_controls = QWidget()
+        controls = QVBoxLayout(self.charlie_controls)
+        controls.setContentsMargins(0,0,0,0)
+        panel.addWidget(self.charlie_controls)
+        self.independent = QCheckBox("Своя пластика · общие акценты")
+        self.independent.setToolTip("Чарли, Рокси и Скарлет двигаются по своим партиям и сходятся на сильных вступлениях")
+        self.charlie.independent = self.settings.value("independent_band",True,type=bool)
+        self.independent.setChecked(self.charlie.independent)
+        self.independent.toggled.connect(self.change_band_mode)
+        controls.addWidget(self.independent)
         gaze = QHBoxLayout()
         gaze.addWidget(QLabel("Взгляд на гриф каждые"))
         self.glance = QSpinBox()
@@ -171,7 +200,7 @@ class SonyStyle(QMainWindow):
         self.look_time.setValue(self.settings.value("glance_beats", 1.65, type=float))
         gaze.addWidget(self.look_time)
         gaze.addWidget(QLabel("доли"))
-        panel.addLayout(gaze)
+        controls.addLayout(gaze)
         self.glance.valueChanged.connect(self.change_gaze)
         self.look_time.valueChanged.connect(self.change_gaze)
         self.change_gaze()
@@ -181,10 +210,10 @@ class SonyStyle(QMainWindow):
         self.stance.addItems(["Авто", "Нога на комбике", "Ноги рядом"])
         self.stance.setToolTip("Во время глубокого наклона смена стойки ждёт окончания подъёма.")
         self.stance.setCurrentIndex(self.settings.value("stance_mode", 0, type=int))
-        self.girl_view.stance_mode = self.stance.currentIndex()
+        self.charlie.stance_mode = self.stance.currentIndex()
         self.stance.currentIndexChanged.connect(self.change_stance)
         stance.addWidget(self.stance)
-        panel.addLayout(stance)
+        controls.addLayout(stance)
         self.deep_controls = {}
         for key, label, low, high, step in (
                 ('minimum','Мин. удержание, такты',1,8,1),
@@ -199,9 +228,9 @@ class SonyStyle(QMainWindow):
             box.setDecimals(0 if step==1 else 1)
             box.setRange(low,high)
             box.setSingleStep(step)
-            box.setValue(self.settings.value('bent_'+key,getattr(self.girl_view.motion,key),type=float))
+            box.setValue(self.settings.value('bent_'+key,getattr(self.charlie.motion,key),type=float))
             row.addWidget(box)
-            panel.addLayout(row)
+            controls.addLayout(row)
             self.deep_controls[key] = box
         self.change_deep()
         for box in self.deep_controls.values():
@@ -212,6 +241,18 @@ class SonyStyle(QMainWindow):
         self.setStyleSheet("""
             QWidget#root { background:#070a0a; }
         """)
+        self.update_scene_controls()
+
+    def update_scene_controls(self):
+        doomer = self.character == "doomer"
+        name = "Doomer" if doomer else "Charlie Rose"
+        self.setWindowTitle(f"MoodAmp  •  {name}")
+        self.doomer.panel_capture.setEnabled(doomer)
+        for widget in (self.environment, self.lighting, self.camera):
+            self.preferences.layout().setRowVisible(widget, not doomer)
+        self.charlie_controls.setVisible(not doomer)
+        self.preferences.adjustSize()
+        self.monitor.adjustSize()
         accent = "#ffd08c" if doomer else "#ff8699"
         self.preferences.setStyleSheet("""
             QDialog {background:#151315;}
@@ -224,21 +265,80 @@ class SonyStyle(QMainWindow):
             QPushButton:hover, QComboBox:focus, QSpinBox:focus {border-color:ACCENT;}
             QComboBox QAbstractItemView {background:#151314;color:#eee;selection-background-color:#802339;}
         """.replace("ACCENT", accent))
-        if doomer:
-            self.girl_view.attach_panel(self.panel)
+
+    def choose_character(self):
+        dialog = CharacterChooser(self, self.character)
+        if dialog.exec() == QDialog.Accepted:
+            self.switch_character(dialog.selection)
+        dialog.deleteLater()
+
+    def switch_character(self, key):
+        if key == self.character:
+            return
+        self.dock.reset()
+        old = self.girl_view
+        view = self.views[key]
+        old.timer.stop()
+        old.hide()
+        if old is self.charlie:
+            self.camera.enable.setChecked(False)
+        self.character = key
+        self.girl_view = view
+        if view.parentWidget() is None:
+            view.setParent(self.centralWidget())
+            view.lower()
+        self.amp.set_cabinet(view is self.doomer, track_loaded=bool(self.playlist))
+        self.update_scene_controls()
+        self.layout_scene()
+        view.show()
+        self.panel.raise_()
+        # The audio engine and its analysis thread never change owners.
+        if self.engine.playing and old.grid is not None and view.grid is not old.grid:
+            view.set_grid(self.engine.analysis_cancel, old.grid)
+        if view not in self.frozen_views:
+            view.set_audio_state(self.amp.state)
+            if self.engine.paused:
+                view.on_seek(self.engine.position)
+                self.frozen_views.add(view)
+            elif self.engine.playing:
+                view.last = None
+        if view is self.charlie:
+            view.update_lighting()
+        view.timer.start()
+        view.animate()
+        view.update()
+
+    def change_band_mode(self, enabled):
+        self.charlie.independent = enabled
+        self.settings.setValue("independent_band",enabled)
+
+    def set_grid(self, token, grid):
+        if token is self.engine.analysis_cancel and not token.is_set():
+            self.girl_view.set_grid(token, grid)
+
+    def on_seek(self, seconds):
+        self.frozen_views.clear()
+        self.girl_view.on_seek(seconds)
+        if self.engine.paused:
+            self.frozen_views.add(self.girl_view)
+
+    def shutdown_views(self):
+        for view in self.views.values():
+            view.shutdown()
 
     def change_environment(self, index):
-        self.girl_view.concert = index == 0
+        self.charlie.concert = index == 0
         self.settings.setValue("studio", index == 1)
-        self.lighting.setEnabled(self.girl_view.concert)
-        self.girl_view.update_lighting()
-        self.girl_view.update()
+        self.lighting.setEnabled(self.charlie.concert)
+        self.charlie.update_lighting()
+        self.dock.layout_dock()
+        self.charlie.update()
 
     def change_lighting(self, index):
-        self.girl_view.live_lighting = bool(index)
+        self.charlie.live_lighting = bool(index)
         self.settings.setValue("live_lighting", bool(index))
-        self.girl_view.update_lighting()
-        self.girl_view.update()
+        self.charlie.update_lighting()
+        self.charlie.update()
 
     def show_preferences(self):
         self.preferences.show()
@@ -247,19 +347,21 @@ class SonyStyle(QMainWindow):
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
+        self.layout_scene()
+
+    def layout_scene(self):
         width,height = self.centralWidget().width(),self.centralWidget().height()
         self.girl_view.setGeometry(self.centralWidget().rect())
         w = min(width//2-24,round((height*.5-34)*1672/941))
         h = round(w*self.amp.panel_height/1672)
         x = width//2-w-8
-        if self.panel is not self.centralWidget():
-            self.panel.setGeometry(x,height-h,w,h)
-            self.amp.setGeometry(0,0,w,h)
-            return
-        # The feet end two pixels above the bottom edge.
-        bottom = height + round(2*h/self.amp.panel_height)
-        self.girl_view.scene_offset_y = bottom - round(height*.958)
-        self.amp.setGeometry(x,bottom-h,w,h)
+        bottom = height
+        if self.girl_view is self.charlie:
+            bottom += round(2*h/self.amp.panel_height)
+            self.charlie.scene_offset_y = bottom - round(height*.958)
+        self.panel.setGeometry(x,bottom-h,w,h)
+        self.amp.setGeometry(0,0,w,h)
+        self.dock.layout_dock()
 
     def play_track(self):
         if not self.playlist:
@@ -273,12 +375,16 @@ class SonyStyle(QMainWindow):
         return label
 
     def open_files(self):
+        folder = self.settings.value("music_folder", "", type=str)
+        if folder and not Path(folder).is_dir():
+            folder = ""
         files, _ = QFileDialog.getOpenFileNames(
-            self, "Добавить аудиофайлы", "",
+            self, "Добавить аудиофайлы", folder,
             "Медиафайлы (*.mp4 *.m4a *.mp3 *.wav *.flac *.ogg *.aac *.wma);;Все файлы (*)"
         )
         if not files:
             return
+        self.settings.setValue("music_folder", str(Path(files[0]).parent))
         self.playlist = files
         self.load_track(0)
 
@@ -318,25 +424,26 @@ class SonyStyle(QMainWindow):
     def change_deep(self):
         controls = self.deep_controls
         controls['maximum'].setMinimum(controls['minimum'].value())
-        motion = self.girl_view.motion
+        motion = self.charlie.motion
         for key,box in controls.items():
             setattr(motion,key,box.value())
             self.settings.setValue('bent_'+key,box.value())
-        motion.plan_kicks(self.girl_view.candidates)
+        motion.plan_kicks(self.charlie.candidates)
 
     def change_stance(self, mode):
-        self.girl_view.stance_mode = mode
+        self.charlie.stance_mode = mode
         self.settings.setValue("stance_mode", mode)
 
     def change_gaze(self):
-        self.girl_view.glance_bars = self.glance.value()
-        self.girl_view.glance_duration = self.look_time.value()
+        self.charlie.glance_bars = self.glance.value()
+        self.charlie.glance_duration = self.look_time.value()
         self.settings.setValue("glance_bars", self.glance.value())
         self.settings.setValue("glance_beats", self.look_time.value())
 
     def change_analyzer(self, index):
         self.settings.setValue("demucs", bool(index))
-        self.engine.set_demucs(bool(index))
+        self.settings.setValue("neuralDrums", index == 2)
+        self.engine.set_demucs(bool(index), index == 2)
 
     def show_analysis_status(self, token, message):
         if token is self.engine.analysis_cancel and not token.is_set():
@@ -344,17 +451,27 @@ class SonyStyle(QMainWindow):
 
     def refresh_diagnostics(self):
         info = self.girl_view.diagnostics
-        if self.camera:
+        if self.character == "charlie":
             info += "\nOpenGL · " + getattr(self.girl_view, "gpu_renderer", "—")
         if self.camera and self.camera.enable.isChecked():
             info += "\nКамера · " + self.camera.status.text()
         self.readout.setText(info)
         grid = self.girl_view.grid
-        separated = self.engine.playing and grid is not None and len(grid[2]) >= 31
+        separated = self.engine.playing and grid is not None and len(grid[2]) >= MIX_ROWS + 6
         self.stem_levels.setVisible(separated)
+        neural = separated and len(grid[2]) >= CYMBALS.stop
+        self.kit_levels.setVisible(neural and self.character == "charlie")
+        if neural:
+            frame = int((self.engine.audible_position()-WINDOW/(2*RATE))*50)
+            frame = max(0, min(grid[2].shape[1]-1, frame))
+            rows = [KIT.start, KIT.start+1, KIT.start+3, *range(CYMBALS.start, CYMBALS.stop), FILL]
+            names = ('Бочка', 'Малый', 'Том', 'Хэт закр.', 'Хэт откр.', 'Райд', 'Крэш', 'Дробь')
+            recent = grid[2][rows, max(0, frame-7):frame+1].max(axis=1)
+            meters = [f'{name} {round(100*hit):3}' for name,hit in zip(names,recent)]
+            self.kit_levels.setText('   '.join(meters[:3]+meters[-1:])+'\n'+'   '.join(meters[3:7]))
         if separated:
             frame = min(grid[2].shape[1]-1, int(self.engine.audible_position()*50))
-            rms = grid[2][25:31, max(0, frame)]
+            rms = grid[2][MIX_ROWS:MIX_ROWS+6, max(0, frame)]
             db = [round(20 * math.log10(max(float(value), .00001))) for value in rms]
             self.stem_levels.setText(
                 f"Гитара {db[0]:4}    Ударные {db[1]:4}    Бас {db[2]:4}  дБFS\n"
@@ -369,7 +486,8 @@ class SonyStyle(QMainWindow):
             self.monitor_timer.start(80)
 
     def change_delay(self, value):
-        self.girl_view.delay_ms = value
+        for view in self.views.values():
+            view.delay_ms = value
         self.settings.setValue("delay_ms", value)
 
     def update_position(self, pos, dur):
@@ -384,6 +502,14 @@ class SonyStyle(QMainWindow):
         self.amp.update()
 
     def update_state(self, state):
+        self.frozen_views.clear()
+        if state == 'PAUSE':
+            self.frozen_views.add(self.girl_view)
+        if state == 'READY':
+            for view in self.views.values():
+                view.set_audio_state(state)
+        else:
+            self.girl_view.set_audio_state(state)
         self.amp.state = state
         self.amp.update()
         if state == 'STOP':
@@ -445,7 +571,7 @@ class SonyStyle(QMainWindow):
                 event.ignore()
                 QTimer.singleShot(200, self.close)
                 return
-        self.girl_view.shutdown()
+        self.shutdown_views()
         self.engine.close()
         event.accept()
 
@@ -453,6 +579,16 @@ class SonyStyle(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    window = SonyStyle()
+    if "--doomer" in sys.argv:
+        character = "doomer"
+    elif "--charlie" in sys.argv:
+        character = "charlie"
+    else:
+        chooser = CharacterChooser()
+        if chooser.exec() != QDialog.Accepted:
+            return
+        character = chooser.selection
+        chooser.deleteLater()
+    window = SonyStyle(character)
     window.show()
     sys.exit(app.exec())

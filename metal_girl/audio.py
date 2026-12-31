@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,21 @@ BLOCK = 1024
 BANDS = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
 
+@lru_cache(maxsize=4)
+def _spectrum_layout(size):
+    # The stream normally uses BLOCK, but a final block can be shorter.
+    return np.hanning(size), np.geomspace(1, size // 2, 17).astype(np.intp)
+
+
+def spectrum_levels(mono):
+    window, edges = _spectrum_layout(len(mono))
+    magnitude = np.abs(np.fft.rfft(mono * window))
+    # Repeated low-frequency edges select a single bin. The last edge
+    # terminates the sixteenth band and is itself excluded.
+    bands = np.maximum.reduceat(magnitude, edges)[:-1]
+    return bands / (bands.max() + 1e-9)
+
+
 def ffmpeg_path():
     path = shutil.which("ffmpeg")
     if not path and os.name == 'nt':
@@ -34,6 +50,7 @@ class AudioEngine(QObject):
     error = Signal(str)
     levels_changed = Signal(object)
     rhythm_ready = Signal(object, object)
+    bass_ready = Signal(object, object)
     analysis_changed = Signal(object, str)
     seeked = Signal(float)
 
@@ -59,6 +76,7 @@ class AudioEngine(QObject):
         self.analysis_cancel = threading.Event()
         self.analysis_thread = None
         self.demucs = False
+        self.neural_kit = False
         self.clock_anchor = None
         self.signal_level = 0.0
         self._samples_played = 0
@@ -91,9 +109,9 @@ class AudioEngine(QObject):
         if self.playing:
             self._start_analysis()
 
-    def set_demucs(self, enabled):
-        if self.demucs != enabled:
-            self.demucs = enabled
+    def set_demucs(self, enabled, neural_kit=False):
+        if (self.demucs, self.neural_kit) != (enabled, neural_kit):
+            self.demucs, self.neural_kit = enabled, neural_kit
             if self.playing:
                 self._start_analysis()
 
@@ -102,19 +120,44 @@ class AudioEngine(QObject):
         self.analysis_cancel = threading.Event()
         self.analysis_changed.emit(self.analysis_cancel, "Анализ микса…")
         self.analysis_thread = threading.Thread(
-            target=self._analyze, args=(self.path, self.analysis_cancel, self.demucs),
+            target=self._analyze, args=(self.path, self.analysis_cancel, self.demucs, self.neural_kit),
             daemon=True)
         self.analysis_thread.start()
 
-    def _analyze(self, path, cancel, demucs):
+    def _analyze(self, path, cancel, demucs, neural_kit):
         def report(message):
             if not cancel.is_set():
                 self.analysis_changed.emit(cancel, message)
 
+        isolated = None
+        started = time.monotonic()
+        def publish(grid):
+            nonlocal isolated
+            from .timeline import score
+            if cancel.is_set():
+                return
+            detected_ms = (time.monotonic()-started)*1000
+            grid = score(grid,cancel)
+            if hasattr(grid,'timeline'):
+                grid.timeline.detected_ms = detected_ms
+            if cancel.is_set():
+                return
+            self.rhythm_ready.emit(cancel,grid)
+            enhanced = bool(grid[2][19,0])
+            if isolated == enhanced:
+                return
+            from .bass_analysis import bass_events
+            try:
+                notes = bass_events(path,ffmpeg_path(),cancel,prefer_stem=enhanced)
+                if notes is not None and not cancel.is_set():
+                    self.bass_ready.emit(cancel,notes)
+                    isolated = enhanced
+            except (OSError,ValueError,subprocess.SubprocessError) as exc:
+                print(f"Bass analysis: {exc}",file=sys.stderr)
         try:
             analyze(ffmpeg_path(), path, cancel,
-                    lambda grid: self.rhythm_ready.emit(cancel, grid),
-                    demucs=demucs, report=report)
+                    publish,
+                    demucs=demucs, neural_kit=neural_kit, report=report)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             print(f"Rhythm analysis: {exc}", file=sys.stderr)
             report("Ошибка анализа трека")
@@ -243,16 +286,8 @@ class AudioEngine(QObject):
             self._last_pos_emit = now
             self.position_changed.emit(self.position, self.duration)
         if len(analysis_mono) >= 128:
-            spectrum = np.fft.rfft(analysis_mono * np.hanning(len(analysis_mono)))
-            power = np.abs(spectrum) ** 2
+            self.levels_changed.emit(spectrum_levels(analysis_mono))
 
-            edges = np.geomspace(1, max(2, len(power) - 1), 17).astype(int)
-            bands = np.array([
-                float(np.max(np.sqrt(power[edges[i]:max(edges[i] + 1, edges[i + 1])])))
-                for i in range(16)
-            ])
-            peak = float(np.max(bands)) + 1e-9
-            self.levels_changed.emit(np.clip(bands / peak, 0.0, 1.0))
 
 
     def _clear_queue(self):

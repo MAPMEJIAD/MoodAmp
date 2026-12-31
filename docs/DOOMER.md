@@ -4,13 +4,13 @@
 
 ## Play the scene
 
-Double-click `Start_Doomer.cmd` in the project root or run the following command in PowerShell after completing the [Windows setup](../README.md#quick-start-on-windows).
+After completing the [Windows setup](../README.md#quick-start-on-windows), open `Start_MoodAmp.cmd` and select **Doomer**. Press **F2** to change scenes while listening. To go straight to the courtyard, double-click `Start_Doomer.cmd` in the project root or run this command in PowerShell.
 
 ```powershell
 .\venv\Scripts\python.exe -m metal_girl --doomer
 ```
 
-The player uses the prebuilt `mike.npz` animation. You can play music without Blender. Charlie has a separate launcher and scene.
+The player uses the prebuilt `mike.npz` animation. You can play music without Blender.
 
 ![Doomer playing guitar on a bench at sunset, with the amp and VHS overlay](screenshots/doomer-player.jpg)
 
